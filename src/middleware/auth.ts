@@ -1,6 +1,6 @@
 import { createClerkClient, verifyToken } from '@clerk/backend';
 import type { NextFunction, Request, Response } from 'express';
-import { devAuthEnabled, env } from '../config/env.js';
+import { env, headerAuthAllowed } from '../config/env.js';
 import { HttpError } from '../lib/http.js';
 import { ensureUser, type ProvisionProfile } from '../services/users.js';
 
@@ -51,7 +51,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
   }
 
   const devId = req.header('x-dev-user-id');
-  if (devId && devAuthEnabled()) {
+  if (devId && headerAuthAllowed(devId)) {
     if (!DEV_ID_PATTERN.test(devId)) throw new HttpError(400, 'Invalid x-dev-user-id');
     const clerkId = `dev_${devId}`;
     const userId = await ensureUser(clerkId, async () => ({
