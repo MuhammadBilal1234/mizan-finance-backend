@@ -6,13 +6,15 @@ import morgan from 'morgan';
 import { sql } from 'drizzle-orm';
 import { env } from './config/env.js';
 import { getDb } from './db/client.js';
-import { requireAuth } from './middleware/auth.js';
+import { attachPersonalLedger, requireAuth } from './middleware/auth.js';
 import { errorHandler, notFoundHandler } from './middleware/errors.js';
 import { analyticsRouter } from './routes/analytics.js';
 import { assetsRouter } from './routes/assets.js';
 import { budgetsRouter } from './routes/budgets.js';
 import { categoriesRouter } from './routes/categories.js';
 import { goalsRouter } from './routes/goals.js';
+import { invitesRouter } from './routes/invites.js';
+import { ledgersRouter } from './routes/ledgers.js';
 import { loansRouter } from './routes/loans.js';
 import { meRouter } from './routes/me.js';
 import { transactionsRouter } from './routes/transactions.js';
@@ -27,10 +29,22 @@ export function createApp() {
   app.use(
     cors({
       origin: env.CORS_ORIGINS ? env.CORS_ORIGINS.split(',').map((s) => s.trim()) : true,
-      allowedHeaders: ['Authorization', 'Content-Type', 'x-dev-user-id', 'x-dev-user-email', 'x-dev-user-name'],
+      allowedHeaders: [
+        'Authorization',
+        'Content-Type',
+        'Idempotency-Key',
+        'x-dev-user-id',
+        'x-dev-user-email',
+        'x-dev-user-name',
+      ],
     }),
   );
-  app.use(compression());
+  // xlsx is already a zip archive; recompressing wastes CPU.
+  app.use(
+    compression({
+      filter: (req, res) => !String(res.getHeader('Content-Type') ?? '').includes('spreadsheetml') && compression.filter(req, res),
+    }),
+  );
   app.use(express.json({ limit: '1mb' }));
   if (env.NODE_ENV !== 'test') app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 
@@ -48,13 +62,21 @@ export function createApp() {
   const api = Router();
   api.use(requireAuth);
   api.use('/me', meRouter);
-  api.use('/categories', categoriesRouter);
-  api.use('/transactions', transactionsRouter);
-  api.use('/budgets', budgetsRouter);
-  api.use('/loans', loansRouter);
-  api.use('/assets', assetsRouter);
-  api.use('/goals', goalsRouter);
-  api.use('/analytics', analyticsRouter);
+  api.use('/ledgers', ledgersRouter);
+  api.use('/invites', invitesRouter);
+
+  // Legacy unscoped endpoints stay permanently pinned to the caller's personal ledger.
+  const personal = Router();
+  personal.use(attachPersonalLedger);
+  personal.use('/categories', categoriesRouter);
+  personal.use('/transactions', transactionsRouter);
+  personal.use('/budgets', budgetsRouter);
+  personal.use('/loans', loansRouter);
+  personal.use('/assets', assetsRouter);
+  personal.use('/goals', goalsRouter);
+  personal.use('/analytics', analyticsRouter);
+  api.use(personal);
+
   app.use('/api/v1', api);
 
   app.use(notFoundHandler);

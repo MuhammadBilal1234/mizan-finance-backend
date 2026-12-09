@@ -25,6 +25,14 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     res.status(400).json({ error: { message: 'Malformed JSON body' } });
     return;
   }
+  const pgCode =
+    err && typeof err === 'object' && 'code' in err
+      ? (err as { code?: string }).code
+      : err && typeof err === 'object' && 'cause' in err && (err as { cause?: { code?: string } }).cause?.code;
+  if (pgCode === '23503') {
+    res.status(409).json({ error: { message: 'Referenced record no longer exists' } });
+    return;
+  }
   console.error(err);
   res.status(500).json({ error: { message: 'Internal server error' } });
 }

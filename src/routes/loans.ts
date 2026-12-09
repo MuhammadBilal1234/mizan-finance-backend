@@ -6,7 +6,8 @@ import { LOAN_TYPES, loanPayments, loans, transactions, type Loan } from '../db/
 import { addMonths } from '../lib/dates.js';
 import { HttpError, notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
-import { uid } from '../middleware/auth.js';
+import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
+import { diffFields, extractIdempotencyKey, recordAudit, runIdempotent, type Tx } from '../services/audit.js';
 import { amortizedPayment, simulateExtraPayment, simulatePayoff, splitPayment } from '../services/loanMath.js';
 import { assertCategory, IdParam } from './categories.js';
 
@@ -66,7 +67,10 @@ export function firstDueAfter(start: Date, now = new Date()): Date {
   return d;
 }
 
-function decorate(loan: Loan & { payments?: (typeof loanPayments.$inferSelect)[] }, totals?: { interestPaid: number; principalPaid: number; count: number }) {
+function decorate(
+  loan: Loan & { payments?: (typeof loanPayments.$inferSelect)[] },
+  totals?: { interestPaid: number; principalPaid: number; count: number },
+) {
   const paidPrincipal = round2(loan.principalAmount - loan.remainingBalance);
   const projection = simulatePayoff(loan.remainingBalance, loan.interestRate, loan.monthlyPayment);
   return {
@@ -82,8 +86,8 @@ function decorate(loan: Loan & { payments?: (typeof loanPayments.$inferSelect)[]
   };
 }
 
-async function paymentTotals(userId: string) {
-  const rows = await getDb()
+async function paymentTotals(ledgerId: string, tx: Tx = getDb()) {
+  const rows = await tx
     .select({
       loanId: loanPayments.loanId,
       interestPaid: sql<number>`coalesce(sum(${loanPayments.interestPaid}), 0)`.mapWith(Number),
@@ -91,32 +95,35 @@ async function paymentTotals(userId: string) {
       count: sql<number>`count(*)`.mapWith(Number),
     })
     .from(loanPayments)
-    .where(eq(loanPayments.userId, userId))
+    .where(eq(loanPayments.ledgerId, ledgerId))
     .groupBy(loanPayments.loanId);
-  return new Map(rows.map((r) => [r.loanId, { ...r, interestPaid: round2(r.interestPaid), principalPaid: round2(r.principalPaid) }]));
+  return new Map(
+    rows.map((r) => [r.loanId, { ...r, interestPaid: round2(r.interestPaid), principalPaid: round2(r.principalPaid) }]),
+  );
 }
 
-async function loadLoan(userId: string, id: string) {
-  const loan = await getDb().query.loans.findFirst({
-    where: and(eq(loans.id, id), eq(loans.userId, userId)),
+async function loadLoan(ledgerId: string, id: string, tx: Tx = getDb()) {
+  const loan = await tx.query.loans.findFirst({
+    where: and(eq(loans.id, id), eq(loans.ledgerId, ledgerId)),
     with: { payments: { orderBy: [desc(loanPayments.paymentDate), desc(loanPayments.createdAt)], limit: 5 } },
   });
   if (!loan) throw notFound('Loan');
-  return decorate(loan, (await paymentTotals(userId)).get(id));
+  return decorate(loan, (await paymentTotals(ledgerId, tx)).get(id));
 }
 
 export const loansRouter = Router();
+loansRouter.use(enforceLedgerWriteRole);
 
 loansRouter.get('/', async (req, res) => {
-  const userId = uid(req);
+  const ledgerId = lid(req);
   const { status } = parse(z.object({ status: z.enum(['active', 'paid_off']).optional() }), req.query);
   const [rows, totals] = await Promise.all([
     getDb().query.loans.findMany({
-      where: and(eq(loans.userId, userId), status ? eq(loans.status, status) : undefined),
+      where: and(eq(loans.ledgerId, ledgerId), status ? eq(loans.status, status) : undefined),
       orderBy: [asc(loans.status), desc(loans.remainingBalance)],
       with: { payments: { orderBy: [desc(loanPayments.paymentDate), desc(loanPayments.createdAt)], limit: 5 } },
     }),
-    paymentTotals(userId),
+    paymentTotals(ledgerId),
   ]);
   const items = rows.map((l) => decorate(l, totals.get(l.id)));
   const active = items.filter((l) => l.status === 'active');
@@ -130,120 +137,207 @@ loansRouter.get('/', async (req, res) => {
 
 loansRouter.get('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
-  res.json(await loadLoan(uid(req), id));
+  res.json(await loadLoan(lid(req), id));
 });
 
 loansRouter.post('/', async (req, res) => {
   const body = parse(CreateSchema, req.body);
+  const ledgerId = lid(req);
   const userId = uid(req);
   const remainingBalance = body.remainingBalance ?? body.principalAmount;
-  const [row] = await getDb()
-    .insert(loans)
-    .values({
-      ...body,
-      userId,
-      lender: body.lender ?? null,
-      remainingBalance,
-      monthlyPayment: body.monthlyPayment ?? amortizedPayment(body.principalAmount, body.interestRate, body.termMonths),
-      nextDueDate: body.nextDueDate ?? firstDueAfter(body.startDate),
-      status: remainingBalance <= 0 ? 'paid_off' : 'active',
-    })
-    .returning({ id: loans.id });
-  res.status(201).json(await loadLoan(userId, row!.id));
+  const created = await getDb().transaction(async (tx) => {
+    const [row] = await tx
+      .insert(loans)
+      .values({
+        ...body,
+        ledgerId,
+        userId,
+        lender: body.lender ?? null,
+        remainingBalance,
+        monthlyPayment: body.monthlyPayment ?? amortizedPayment(body.principalAmount, body.interestRate, body.termMonths),
+        nextDueDate: body.nextDueDate ?? firstDueAfter(body.startDate),
+        status: remainingBalance <= 0 ? 'paid_off' : 'active',
+      })
+      .returning();
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'loan.create',
+      entityType: 'loan',
+      entityId: row!.id,
+      summary: `Added loan ${row!.name} (${row!.principalAmount})`,
+      changes: { name: row!.name, principalAmount: row!.principalAmount, interestRate: row!.interestRate },
+    });
+    return loadLoan(ledgerId, row!.id, tx);
+  });
+  res.status(201).json(created);
 });
 
 loansRouter.patch('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
   const body = parse(UpdateSchema, req.body);
+  const ledgerId = lid(req);
   const userId = uid(req);
-  const patch: Partial<typeof loans.$inferInsert> = { ...body };
-  if (body.remainingBalance !== undefined && body.status === undefined) {
-    patch.status = body.remainingBalance <= 0 ? 'paid_off' : 'active';
-  }
-  const [row] = await getDb()
-    .update(loans)
-    .set(patch)
-    .where(and(eq(loans.id, id), eq(loans.userId, userId)))
-    .returning({ id: loans.id });
-  if (!row) throw notFound('Loan');
-  res.json(await loadLoan(userId, id));
+  const updated = await getDb().transaction(async (tx) => {
+    const [before] = await tx
+      .select()
+      .from(loans)
+      .where(and(eq(loans.id, id), eq(loans.ledgerId, ledgerId)))
+      .for('update');
+    if (!before) throw notFound('Loan');
+
+    const patch: Partial<typeof loans.$inferInsert> = { ...body };
+    if (body.remainingBalance !== undefined && body.status === undefined) {
+      patch.status = body.remainingBalance <= 0 ? 'paid_off' : 'active';
+    }
+    const [after] = await tx
+      .update(loans)
+      .set(patch)
+      .where(and(eq(loans.id, id), eq(loans.ledgerId, ledgerId)))
+      .returning();
+
+    const changes = diffFields(before, after!, [
+      'name',
+      'lender',
+      'loanType',
+      'principalAmount',
+      'remainingBalance',
+      'interestRate',
+      'monthlyPayment',
+      'termMonths',
+      'status',
+    ]);
+    if (changes) {
+      await recordAudit(tx, {
+        ledgerId,
+        actorUserId: userId,
+        action: 'loan.update',
+        entityType: 'loan',
+        entityId: id,
+        summary: `Updated loan ${after!.name}`,
+        changes,
+      });
+    }
+    return loadLoan(ledgerId, id, tx);
+  });
+  res.json(updated);
 });
 
 loansRouter.delete('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
-  const [row] = await getDb()
-    .delete(loans)
-    .where(and(eq(loans.id, id), eq(loans.userId, uid(req))))
-    .returning({ id: loans.id });
-  if (!row) throw notFound('Loan');
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  await getDb().transaction(async (tx) => {
+    const [row] = await tx
+      .delete(loans)
+      .where(and(eq(loans.id, id), eq(loans.ledgerId, ledgerId)))
+      .returning();
+    if (!row) throw notFound('Loan');
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'loan.delete',
+      entityType: 'loan',
+      entityId: id,
+      summary: `Deleted loan ${row.name}`,
+      changes: { name: row.name, remainingBalance: row.remainingBalance },
+    });
+  });
   res.status(204).end();
 });
 
 loansRouter.post('/:id/payments', async (req, res) => {
   const { id } = parse(IdParam, req.params);
   const body = parse(PaymentSchema, req.body);
+  const ledgerId = lid(req);
   const userId = uid(req);
-  if (body.recordAsExpense && body.categoryId) await assertCategory(userId, body.categoryId, 'expense');
+  const idempotencyKey = extractIdempotencyKey(req);
 
-  const result = await getDb().transaction(async (tx) => {
-    const [loan] = await tx
-      .select()
-      .from(loans)
-      .where(and(eq(loans.id, id), eq(loans.userId, userId)))
-      .for('update');
-    if (!loan) throw notFound('Loan');
-    if (loan.status === 'paid_off' || loan.remainingBalance <= 0) throw new HttpError(409, 'Loan is already paid off');
+  const { statusCode, body: responseBody } = await runIdempotent(
+    { ledgerId, actorUserId: userId, endpoint: `loan.payment:${id}`, key: idempotencyKey, payload: req.body, statusCode: 201 },
+    async (tx) => {
+      if (body.recordAsExpense && body.categoryId) await assertCategory(ledgerId, body.categoryId, 'expense', tx);
 
-    const split = splitPayment(loan.remainingBalance, loan.interestRate, body.amount);
-    const [payment] = await tx
-      .insert(loanPayments)
-      .values({
-        loanId: id,
-        userId,
-        amount: split.applied,
-        principalPaid: split.principalPaid,
-        interestPaid: split.interestPaid,
-        paymentDate: body.paymentDate,
-        note: body.note ?? null,
-      })
-      .returning();
+      const [loan] = await tx
+        .select()
+        .from(loans)
+        .where(and(eq(loans.id, id), eq(loans.ledgerId, ledgerId)))
+        .for('update');
+      if (!loan) throw notFound('Loan');
+      if (loan.status === 'paid_off' || loan.remainingBalance <= 0) {
+        throw new HttpError(409, 'Loan is already paid off');
+      }
 
-    const nextDueDate = split.paidOff
-      ? null
-      : !body.isExtra && loan.nextDueDate
-        ? addMonths(loan.nextDueDate, 1)
-        : loan.nextDueDate;
-    await tx
-      .update(loans)
-      .set({ remainingBalance: split.newBalance, status: split.paidOff ? 'paid_off' : 'active', nextDueDate })
-      .where(eq(loans.id, id));
-
-    let transaction = null;
-    if (body.recordAsExpense) {
-      [transaction] = await tx
-        .insert(transactions)
+      const split = splitPayment(loan.remainingBalance, loan.interestRate, body.amount);
+      const [payment] = await tx
+        .insert(loanPayments)
         .values({
+          ledgerId,
+          loanId: id,
           userId,
-          type: 'expense',
           amount: split.applied,
-          title: `${loan.name} payment`,
-          note: body.note ?? `Principal ${split.principalPaid} · Interest ${split.interestPaid}`,
-          categoryId: body.categoryId ?? null,
-          paymentMethod: body.paymentMethod,
-          date: body.paymentDate,
-          loanPaymentId: payment!.id,
+          principalPaid: split.principalPaid,
+          interestPaid: split.interestPaid,
+          paymentDate: body.paymentDate,
+          note: body.note ?? null,
         })
         .returning();
-    }
-    return { payment: payment!, split, transaction };
-  });
 
-  res.status(201).json({
-    payment: result.payment,
-    transaction: result.transaction,
-    overpaymentIgnored: round2(body.amount - result.split.applied),
-    loan: await loadLoan(userId, id),
-  });
+      const nextDueDate = split.paidOff
+        ? null
+        : !body.isExtra && loan.nextDueDate
+          ? addMonths(loan.nextDueDate, 1)
+          : loan.nextDueDate;
+      await tx
+        .update(loans)
+        .set({ remainingBalance: split.newBalance, status: split.paidOff ? 'paid_off' : 'active', nextDueDate })
+        .where(and(eq(loans.id, id), eq(loans.ledgerId, ledgerId)));
+
+      let transaction = null;
+      if (body.recordAsExpense) {
+        [transaction] = await tx
+          .insert(transactions)
+          .values({
+            ledgerId,
+            userId,
+            type: 'expense',
+            amount: split.applied,
+            title: `${loan.name} payment`,
+            note: body.note ?? `Principal ${split.principalPaid} · Interest ${split.interestPaid}`,
+            categoryId: body.categoryId ?? null,
+            paymentMethod: body.paymentMethod,
+            date: body.paymentDate,
+            loanPaymentId: payment!.id,
+          })
+          .returning();
+      }
+
+      await recordAudit(tx, {
+        ledgerId,
+        actorUserId: userId,
+        action: 'loan.payment',
+        entityType: 'loan',
+        entityId: id,
+        summary: `Logged ${loan.name} payment (${split.applied})`,
+        changes: {
+          amount: split.applied,
+          principalPaid: split.principalPaid,
+          interestPaid: split.interestPaid,
+          remainingBalance: [loan.remainingBalance, split.newBalance],
+          recordedAsExpense: Boolean(transaction),
+        },
+      });
+
+      return {
+        payment: payment!,
+        transaction,
+        overpaymentIgnored: round2(body.amount - split.applied),
+        loan: await loadLoan(ledgerId, id, tx),
+      };
+    },
+  );
+
+  res.status(statusCode).json(responseBody);
 });
 
 loansRouter.get('/:id/simulate', async (req, res) => {
@@ -255,7 +349,11 @@ loansRouter.get('/:id/simulate', async (req, res) => {
   const [loan] = await getDb()
     .select()
     .from(loans)
-    .where(and(eq(loans.id, id), eq(loans.userId, uid(req))));
+    .where(and(eq(loans.id, id), eq(loans.ledgerId, lid(req))));
   if (!loan) throw notFound('Loan');
-  res.json({ loanId: loan.id, name: loan.name, ...simulateExtraPayment(loan.remainingBalance, loan.interestRate, loan.monthlyPayment, extraMonthly) });
+  res.json({
+    loanId: loan.id,
+    name: loan.name,
+    ...simulateExtraPayment(loan.remainingBalance, loan.interestRate, loan.monthlyPayment, extraMonthly),
+  });
 });

@@ -323,13 +323,15 @@ describe('demo seed & analytics', () => {
     const json = await u.get('/api/v1/analytics/export?format=json');
     expect(json.status).toBe(200);
     expect(json.body.transactions).toHaveLength(firstSummary.transactions!);
-    expect(json.body.profile.clerkId).toBeUndefined();
+    expect(json.body.profile).toBeUndefined();
+    expect(json.body.ledger).toBeDefined();
+    expect(json.body.ledger.clerkId).toBeUndefined();
     expect(json.body.loanPayments.length).toBe(firstSummary.loanPayments);
     const csv = await u.get('/api/v1/analytics/export?format=csv');
     expect(csv.headers['content-type']).toMatch(/text\/csv/);
     expect(csv.headers['content-disposition']).toMatch(/attachment/);
     const lines = csv.text.trim().split('\n');
-    expect(lines[0]).toBe('id,date,type,amount,title,category,paymentMethod,note,isRecurring,recurringInterval');
+    expect(lines[0]).toBe('id,date,type,amount,title,category,paymentMethod,note,isRecurring,recurringInterval,addedBy');
     expect(lines).toHaveLength(firstSummary.transactions! + 1);
   });
 });

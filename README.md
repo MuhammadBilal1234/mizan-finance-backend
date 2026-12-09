@@ -34,7 +34,7 @@ npm run dev                 # http://localhost:4000
 `/api/v1/budgets` (GET with `spentAmount`/`percentUsed`, PUT upsert, DELETE)
 `/api/v1/loans` + `POST /:id/payments` + `GET /:id/simulate?extraMonthly=`
 `/api/v1/assets` (portfolio summary) · `/api/v1/goals` (+ `PATCH {contribute}` / `POST /:id/contribute`)
-`/api/v1/analytics/{overview,compare,trends,export}`
+`/api/v1/analytics/{overview,compare,trends,snapshot,export}` (export: `format=json|csv|xlsx&period=all|month|last_month|3m|6m|ytd`, editor+)
 
 Conventions: money is `numeric(14,2)` serialized as JSON numbers; months are `YYYY-MM` in UTC;
 errors are `{ "error": { "message", "issues"? } }`; compare deltas are `monthB − monthA`.

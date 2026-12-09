@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { getDb } from '../db/client.js';
 import { categories } from '../db/schema.js';
 import { HttpError, notFound, parse } from '../lib/http.js';
-import { uid } from '../middleware/auth.js';
+import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
+import { diffFields, recordAudit, type Tx } from '../services/audit.js';
 
 export const IdParam = z.object({ id: z.string().uuid() });
 const Hex = z.string().regex(/^#[0-9A-Fa-f]{6}$/, 'Expected #RRGGBB');
@@ -17,12 +18,17 @@ const CreateSchema = z.object({
 });
 const UpdateSchema = CreateSchema.partial().refine((o) => Object.keys(o).length > 0, 'No fields to update');
 
-/** Throws 400 unless the category exists, belongs to the user, and (optionally) matches type. */
-export async function assertCategory(userId: string, categoryId: string, type?: 'expense' | 'income') {
-  const [cat] = await getDb()
+/** Throws 400 unless the category exists, belongs to the ledger, and (optionally) matches type. */
+export async function assertCategory(
+  ledgerId: string,
+  categoryId: string,
+  type?: 'expense' | 'income',
+  tx: Tx = getDb(),
+) {
+  const [cat] = await tx
     .select()
     .from(categories)
-    .where(and(eq(categories.id, categoryId), eq(categories.userId, userId)))
+    .where(and(eq(categories.id, categoryId), eq(categories.ledgerId, ledgerId)))
     .limit(1);
   if (!cat) throw new HttpError(400, 'Unknown categoryId');
   if (type && cat.type !== type) throw new HttpError(400, `Category is of type '${cat.type}', expected '${type}'`);
@@ -30,43 +36,93 @@ export async function assertCategory(userId: string, categoryId: string, type?: 
 }
 
 export const categoriesRouter = Router();
+categoriesRouter.use(enforceLedgerWriteRole);
 
 categoriesRouter.get('/', async (req, res) => {
   const { type } = parse(z.object({ type: z.enum(['expense', 'income']).optional() }), req.query);
-  const userId = uid(req);
+  const ledgerId = lid(req);
   const rows = await getDb()
     .select()
     .from(categories)
-    .where(and(eq(categories.userId, userId), type ? eq(categories.type, type) : undefined))
+    .where(and(eq(categories.ledgerId, ledgerId), type ? eq(categories.type, type) : undefined))
     .orderBy(asc(categories.type), asc(categories.createdAt), asc(categories.name));
   res.json({ items: rows });
 });
 
 categoriesRouter.post('/', async (req, res) => {
   const body = parse(CreateSchema, req.body);
-  const [row] = await getDb().insert(categories).values({ ...body, userId: uid(req) }).returning();
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  const row = await getDb().transaction(async (tx) => {
+    const [created] = await tx.insert(categories).values({ ...body, ledgerId, userId }).returning();
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'category.create',
+      entityType: 'category',
+      entityId: created!.id,
+      summary: `Created category ${created!.name}`,
+      changes: { name: created!.name, type: created!.type },
+    });
+    return created!;
+  });
   res.status(201).json(row);
 });
 
 categoriesRouter.patch('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
   const body = parse(UpdateSchema, req.body);
-  const [row] = await getDb()
-    .update(categories)
-    .set(body)
-    .where(and(eq(categories.id, id), eq(categories.userId, uid(req))))
-    .returning();
-  if (!row) throw notFound('Category');
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  const row = await getDb().transaction(async (tx) => {
+    const [before] = await tx
+      .select()
+      .from(categories)
+      .where(and(eq(categories.id, id), eq(categories.ledgerId, ledgerId)))
+      .for('update');
+    if (!before) throw notFound('Category');
+    const [updated] = await tx
+      .update(categories)
+      .set(body)
+      .where(and(eq(categories.id, id), eq(categories.ledgerId, ledgerId)))
+      .returning();
+    const changes = diffFields(before, updated!, ['name', 'type', 'icon', 'color']);
+    if (changes) {
+      await recordAudit(tx, {
+        ledgerId,
+        actorUserId: userId,
+        action: 'category.update',
+        entityType: 'category',
+        entityId: id,
+        summary: `Updated category ${updated!.name}`,
+        changes,
+      });
+    }
+    return updated!;
+  });
   res.json(row);
 });
 
 categoriesRouter.delete('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
+  const ledgerId = lid(req);
+  const userId = uid(req);
   // Transactions keep their history (category_id -> NULL); budgets cascade.
-  const [row] = await getDb()
-    .delete(categories)
-    .where(and(eq(categories.id, id), eq(categories.userId, uid(req))))
-    .returning({ id: categories.id });
-  if (!row) throw notFound('Category');
+  await getDb().transaction(async (tx) => {
+    const [deleted] = await tx
+      .delete(categories)
+      .where(and(eq(categories.id, id), eq(categories.ledgerId, ledgerId)))
+      .returning();
+    if (!deleted) throw notFound('Category');
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'category.delete',
+      entityType: 'category',
+      entityId: id,
+      summary: `Deleted category ${deleted.name}`,
+      changes: { name: deleted.name, type: deleted.type },
+    });
+  });
   res.status(204).end();
 });

@@ -1,26 +1,31 @@
-import { and, asc, desc, eq, gte, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { getDb } from '../db/client.js';
 import {
+  assetValuations,
   assetsInvestments,
   budgets,
   categories,
+  ledgers,
   loanPayments,
   loans,
   savingsGoals,
   transactions,
   users,
 } from '../db/schema.js';
-import { currentMonth, lastMonths, monthRange, shiftMonth } from '../lib/dates.js';
+import { currentMonth, lastMonths, monthRange, resolvePeriod, shiftMonth, type PeriodKey } from '../lib/dates.js';
+import { HttpError, notFound } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
-import { budgetsWithSpend } from '../routes/budgets.js';
 import { portfolioSummary } from '../routes/assets.js';
+import { budgetsWithSpend } from '../routes/budgets.js';
 import { txColumns } from '../routes/transactions.js';
 import type { CategoryAmount, MonthTotals } from './compare.js';
 import { computeHealthScore } from './healthScore.js';
 import { buildInsights } from './insights.js';
+import { safeText } from './excelExport.js';
+import { netWorthSeries } from './valuations.js';
 
 const monthExpr = sql<string>`to_char(${transactions.date} at time zone 'UTC', 'YYYY-MM')`;
-const amountSum = sql<number>`coalesce(sum(${transactions.amount}), 0)`.mapWith(Number);
+export const amountSum = sql<number>`coalesce(sum(${transactions.amount}), 0)`.mapWith(Number);
 
 export interface MonthPoint {
   month: string;
@@ -31,14 +36,14 @@ export interface MonthPoint {
 }
 
 /** Income/expense per month for an inclusive month range (zero-filled). */
-export async function monthlySeries(userId: string, months: string[]): Promise<MonthPoint[]> {
+export async function monthlySeries(ledgerId: string, months: string[]): Promise<MonthPoint[]> {
   if (months.length === 0) return [];
   const start = monthRange(months[0]!).start;
   const end = monthRange(months[months.length - 1]!).end;
   const rows = await getDb()
     .select({ month: monthExpr, type: transactions.type, total: amountSum })
     .from(transactions)
-    .where(and(eq(transactions.userId, userId), gte(transactions.date, start), lt(transactions.date, end)))
+    .where(and(eq(transactions.ledgerId, ledgerId), gte(transactions.date, start), lt(transactions.date, end)))
     .groupBy(monthExpr, transactions.type);
   const byMonth = new Map<string, MonthTotals>(months.map((m) => [m, { income: 0, expense: 0 }]));
   for (const r of rows) {
@@ -52,12 +57,12 @@ export async function monthlySeries(userId: string, months: string[]): Promise<M
   });
 }
 
-export async function monthTotals(userId: string, month: string): Promise<MonthTotals> {
-  const [p] = await monthlySeries(userId, [month]);
+export async function monthTotals(ledgerId: string, month: string): Promise<MonthTotals> {
+  const [p] = await monthlySeries(ledgerId, [month]);
   return { income: p!.income, expense: p!.expense };
 }
 
-export async function categoryAmounts(userId: string, month: string): Promise<CategoryAmount[]> {
+export async function categoryAmounts(ledgerId: string, month: string): Promise<CategoryAmount[]> {
   const { start, end } = monthRange(month);
   const rows = await getDb()
     .select({
@@ -70,7 +75,7 @@ export async function categoryAmounts(userId: string, month: string): Promise<Ca
     })
     .from(transactions)
     .leftJoin(categories, eq(categories.id, transactions.categoryId))
-    .where(and(eq(transactions.userId, userId), gte(transactions.date, start), lt(transactions.date, end)))
+    .where(and(eq(transactions.ledgerId, ledgerId), gte(transactions.date, start), lt(transactions.date, end)))
     .groupBy(transactions.categoryId, categories.name, transactions.type, categories.icon, categories.color);
   return rows.map((r) => ({ ...r, amount: round2(r.amount) }));
 }
@@ -78,29 +83,25 @@ export async function categoryAmounts(userId: string, month: string): Promise<Ca
 const DAY = 24 * 60 * 60 * 1000;
 const daysBetween = (from: Date, to: Date) => Math.ceil((to.getTime() - from.getTime()) / DAY);
 
-export async function overview(userId: string, month: string, now = new Date()) {
+export async function overview(ledgerId: string, month: string, now = new Date()) {
   const db = getDb();
-  const nowMonth = currentMonth(now);
   const window = lastMonths(month, 6);
-  // Net worth history is reconstructed backwards from today's balance sheet,
-  // so we need cash flow from the window start through the current month.
-  const seriesEnd = month > nowMonth ? month : nowMonth;
-  const seriesMonths: string[] = [];
-  for (let m = window[0]!; m <= seriesEnd; m = shiftMonth(m, 1)) seriesMonths.push(m);
 
-  const [series, assetRows, activeLoans, budgetRows, goals, cats, prevCats, recent] = await Promise.all([
-    monthlySeries(userId, seriesMonths),
-    db.select().from(assetsInvestments).where(eq(assetsInvestments.userId, userId)),
-    db.select().from(loans).where(and(eq(loans.userId, userId), eq(loans.status, 'active'))).orderBy(asc(loans.nextDueDate)),
-    budgetsWithSpend(userId, month),
-    db.select().from(savingsGoals).where(eq(savingsGoals.userId, userId)),
-    categoryAmounts(userId, month),
-    categoryAmounts(userId, shiftMonth(month, -1)),
+  const [series, worth, assetRows, activeLoans, budgetRows, goals, cats, prevCats, recent] = await Promise.all([
+    monthlySeries(ledgerId, window),
+    netWorthSeries(ledgerId, window, now),
+    db.select().from(assetsInvestments).where(and(eq(assetsInvestments.ledgerId, ledgerId), isNull(assetsInvestments.disposedAt))),
+    db.select().from(loans).where(and(eq(loans.ledgerId, ledgerId), eq(loans.status, 'active'))).orderBy(asc(loans.nextDueDate)),
+    budgetsWithSpend(ledgerId, month),
+    db.select().from(savingsGoals).where(eq(savingsGoals.ledgerId, ledgerId)),
+    categoryAmounts(ledgerId, month),
+    categoryAmounts(ledgerId, shiftMonth(month, -1)),
     db
       .select(txColumns)
       .from(transactions)
       .leftJoin(categories, eq(categories.id, transactions.categoryId))
-      .where(and(eq(transactions.userId, userId), lt(transactions.date, monthRange(month).end)))
+      .leftJoin(users, eq(users.id, transactions.userId))
+      .where(and(eq(transactions.ledgerId, ledgerId), lt(transactions.date, monthRange(month).end)))
       .orderBy(desc(transactions.date), desc(transactions.createdAt))
       .limit(6),
   ]);
@@ -115,10 +116,7 @@ export async function overview(userId: string, month: string, now = new Date()) 
   const current = point(month);
   const previous = series.find((p) => p.month === shiftMonth(month, -1));
 
-  const netWorthTrend = window.map((m) => {
-    const after = series.filter((p) => p.month > m && p.month <= nowMonth).reduce((s, p) => s + p.netSavings, 0);
-    return { month: m, netWorth: round2(netWorth - after) };
-  });
+  const netWorthTrend = worth.map((p) => ({ month: p.month, netWorth: p.netWorth }));
 
   const windowPoints = window.map(point);
   const active = windowPoints.filter((p) => p.expense > 0);
@@ -218,8 +216,8 @@ export async function overview(userId: string, month: string, now = new Date()) 
   };
 }
 
-export async function trends(userId: string, months: number, endMonth = currentMonth()) {
-  const series = await monthlySeries(userId, lastMonths(endMonth, months));
+export async function trends(ledgerId: string, months: number, endMonth = currentMonth()) {
+  const series = await monthlySeries(ledgerId, lastMonths(endMonth, months));
   const totalIncome = round2(series.reduce((s, p) => s + p.income, 0));
   const totalExpense = round2(series.reduce((s, p) => s + p.expense, 0));
   return {
@@ -238,33 +236,98 @@ export async function trends(userId: string, months: number, endMonth = currentM
   };
 }
 
-export async function exportAll(userId: string) {
+/** Mutable only so tests can lower the caps. maxBytes keeps responses under Vercel's 4.5 MB limit. */
+export const EXPORT_LIMITS = { maxRows: 25_000, maxBytes: 4_000_000 };
+export type ExportPeriod = PeriodKey | 'all';
+
+/**
+ * Strictly ledger-scoped export: never exposes member user rows or Clerk IDs.
+ * A period limits transactions, budgets, loan payments and valuations; other entities are full current state.
+ */
+export async function exportAll(ledgerId: string, periodKey: ExportPeriod = 'all', now = new Date()) {
   const db = getDb();
-  const [profile, cats, txs, buds, lns, pays, assets, goals] = await Promise.all([
-    db.select().from(users).where(eq(users.id, userId)),
-    db.select().from(categories).where(eq(categories.userId, userId)).orderBy(asc(categories.name)),
+  const period = periodKey === 'all' ? null : resolvePeriod(periodKey, now);
+  const range = period
+    ? { start: monthRange(period.startMonth).start, end: monthRange(period.endMonth).end, months: period.months }
+    : null;
+  const [ledgerRows, cats, txs, buds, lns, pays, assets, valuations, goals] = await Promise.all([
+    db
+      .select({
+        id: ledgers.id,
+        name: ledgers.name,
+        currency: ledgers.currency,
+        monthlyIncomeGoal: ledgers.monthlyIncomeGoal,
+        createdAt: ledgers.createdAt,
+      })
+      .from(ledgers)
+      .where(eq(ledgers.id, ledgerId))
+      .limit(1),
+    db.select().from(categories).where(eq(categories.ledgerId, ledgerId)).orderBy(asc(categories.name)),
     db
       .select(txColumns)
       .from(transactions)
       .leftJoin(categories, eq(categories.id, transactions.categoryId))
-      .where(eq(transactions.userId, userId))
-      .orderBy(desc(transactions.date)),
-    db.select().from(budgets).where(eq(budgets.userId, userId)).orderBy(desc(budgets.month)),
-    db.select().from(loans).where(eq(loans.userId, userId)),
-    db.select().from(loanPayments).where(eq(loanPayments.userId, userId)).orderBy(desc(loanPayments.paymentDate)),
-    db.select().from(assetsInvestments).where(eq(assetsInvestments.userId, userId)),
-    db.select().from(savingsGoals).where(eq(savingsGoals.userId, userId)),
+      .leftJoin(users, eq(users.id, transactions.userId))
+      .where(
+        and(
+          eq(transactions.ledgerId, ledgerId),
+          range ? and(gte(transactions.date, range.start), lt(transactions.date, range.end)) : undefined,
+        ),
+      )
+      .orderBy(desc(transactions.date))
+      .limit(EXPORT_LIMITS.maxRows + 1),
+    db
+      .select()
+      .from(budgets)
+      .where(and(eq(budgets.ledgerId, ledgerId), range ? inArray(budgets.month, range.months) : undefined))
+      .orderBy(desc(budgets.month)),
+    db.select().from(loans).where(eq(loans.ledgerId, ledgerId)),
+    db
+      .select()
+      .from(loanPayments)
+      .where(
+        and(
+          eq(loanPayments.ledgerId, ledgerId),
+          range ? and(gte(loanPayments.paymentDate, range.start), lt(loanPayments.paymentDate, range.end)) : undefined,
+        ),
+      )
+      .orderBy(desc(loanPayments.paymentDate)),
+    db.select().from(assetsInvestments).where(eq(assetsInvestments.ledgerId, ledgerId)),
+    db
+      .select({
+        id: assetValuations.id,
+        assetId: assetValuations.assetId,
+        month: assetValuations.month,
+        value: assetValuations.value,
+        quantity: assetValuations.quantity,
+        costBasis: assetValuations.costBasis,
+        recordedAt: assetValuations.recordedAt,
+        assetName: assetsInvestments.name,
+        symbol: assetsInvestments.symbol,
+        assetClass: assetsInvestments.assetClass,
+        disposedAt: assetsInvestments.disposedAt,
+      })
+      .from(assetValuations)
+      .innerJoin(assetsInvestments, eq(assetsInvestments.id, assetValuations.assetId))
+      .where(and(eq(assetValuations.ledgerId, ledgerId), range ? inArray(assetValuations.month, range.months) : undefined))
+      .orderBy(desc(assetValuations.month), asc(assetsInvestments.name)),
+    db.select().from(savingsGoals).where(eq(savingsGoals.ledgerId, ledgerId)),
   ]);
-  const { clerkId: _clerkId, ...safeProfile } = profile[0]!;
+  const ledger = ledgerRows[0];
+  if (!ledger) throw notFound('Ledger');
+  if (txs.length > EXPORT_LIMITS.maxRows) {
+    throw new HttpError(413, `Export exceeds ${EXPORT_LIMITS.maxRows.toLocaleString('en-US')} rows; choose a shorter period`);
+  }
   return {
     exportedAt: new Date().toISOString(),
-    profile: safeProfile,
+    ledger,
     categories: cats,
     transactions: txs,
     budgets: buds,
     loans: lns,
     loanPayments: pays,
     assets,
+    assetValuations: valuations,
     savingsGoals: goals,
   };
 }
@@ -273,14 +336,14 @@ export async function exportAll(userId: string) {
 export function csvCell(v: unknown): string {
   if (v === null || v === undefined) return '';
   let s = v instanceof Date ? v.toISOString() : String(v);
-  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  if (typeof v === 'string') s = safeText(s);
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 export function transactionsCsv(txs: Awaited<ReturnType<typeof exportAll>>['transactions']): string {
-  const header = ['id', 'date', 'type', 'amount', 'title', 'category', 'paymentMethod', 'note', 'isRecurring', 'recurringInterval'];
+  const header = ['id', 'date', 'type', 'amount', 'title', 'category', 'paymentMethod', 'note', 'isRecurring', 'recurringInterval', 'addedBy'];
   const lines = txs.map((t) =>
-    [t.id, t.date, t.type, t.amount.toFixed(2), t.title, t.categoryName, t.paymentMethod, t.note, t.isRecurring, t.recurringInterval]
+    [t.id, t.date, t.type, t.amount.toFixed(2), t.title, t.categoryName, t.paymentMethod, t.note, t.isRecurring, t.recurringInterval, t.createdByName]
       .map(csvCell)
       .join(','),
   );

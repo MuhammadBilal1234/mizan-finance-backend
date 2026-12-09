@@ -1,21 +1,25 @@
 import { randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { count, eq } from 'drizzle-orm';
 import { getDb } from '../db/client.js';
 import { DEFAULT_CATEGORIES } from '../db/defaults.js';
 import {
+  assetValuations,
   assetsInvestments,
   budgets,
   categories,
+  ledgerMembers,
   loanPayments,
   loans,
   savingsGoals,
   transactions,
 } from '../db/schema.js';
 import { addMonths, currentMonth, lastMonths, monthRange } from '../lib/dates.js';
+import { HttpError } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
+import { recordAudit } from './audit.js';
 import { amortizedPayment, splitPayment } from './loanMath.js';
 
-/** Deterministic PRNG so a user's demo data is stable across resets. */
+/** Deterministic PRNG so a ledger's demo data is stable across resets. */
 function mulberry32(seed: number) {
   return () => {
     seed |= 0;
@@ -39,30 +43,55 @@ const MERCHANTS: Record<string, string[]> = {
   Education: ['Coursera', 'O’Reilly Books', 'Udemy Course', 'Language Class'],
 };
 
-export async function seedDemo(userId: string, now = new Date()) {
-  const rnd = mulberry32(hash(userId));
+export async function seedDemo(ledgerId: string, actorUserId: string, now = new Date()) {
+  const rnd = mulberry32(hash(ledgerId));
   const between = (min: number, max: number) => round2(min + rnd() * (max - min));
   const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)]!;
   const months = lastMonths(currentMonth(now), 6);
 
   return getDb().transaction(async (tx) => {
-    // Reset: wipe this user's data (payments cascade from loans) and restore default categories.
-    await tx.delete(transactions).where(eq(transactions.userId, userId));
-    await tx.delete(budgets).where(eq(budgets.userId, userId));
-    await tx.delete(loans).where(eq(loans.userId, userId));
-    await tx.delete(assetsInvestments).where(eq(assetsInvestments.userId, userId));
-    await tx.delete(savingsGoals).where(eq(savingsGoals.userId, userId));
-    await tx.delete(categories).where(eq(categories.userId, userId));
+    const [memberCount] = await tx
+      .select({ n: count() })
+      .from(ledgerMembers)
+      .where(eq(ledgerMembers.ledgerId, ledgerId));
+    if ((memberCount?.n ?? 0) > 1) {
+      throw new HttpError(403, 'Demo seeding is disabled on shared ledgers');
+    }
+
+    // Reset: wipe this ledger's data (payments cascade from loans) and restore default categories.
+    await tx.delete(transactions).where(eq(transactions.ledgerId, ledgerId));
+    await tx.delete(budgets).where(eq(budgets.ledgerId, ledgerId));
+    await tx.delete(loans).where(eq(loans.ledgerId, ledgerId));
+    await tx.delete(assetsInvestments).where(eq(assetsInvestments.ledgerId, ledgerId));
+    await tx.delete(savingsGoals).where(eq(savingsGoals.ledgerId, ledgerId));
+    await tx.delete(categories).where(eq(categories.ledgerId, ledgerId));
     const cats = await tx
       .insert(categories)
-      .values(DEFAULT_CATEGORIES.map((c) => ({ ...c, userId, isDefault: true })))
+      .values(DEFAULT_CATEGORIES.map((c) => ({ ...c, ledgerId, userId: actorUserId, isDefault: true })))
       .returning();
     const cat = (n: CatName) => cats.find((c) => c.name === n)!.id;
 
     const rows: TxInsert[] = [];
-    const add = (type: 'expense' | 'income', c: CatName, title: string, amount: number, date: Date, extra: Partial<TxInsert> = {}) => {
+    const add = (
+      type: 'expense' | 'income',
+      c: CatName,
+      title: string,
+      amount: number,
+      date: Date,
+      extra: Partial<TxInsert> = {},
+    ) => {
       if (date > now) return;
-      rows.push({ userId, type, categoryId: cat(c), title, amount: round2(amount), date, paymentMethod: 'card', ...extra });
+      rows.push({
+        ledgerId,
+        userId: actorUserId,
+        type,
+        categoryId: cat(c),
+        title,
+        amount: round2(amount),
+        date,
+        paymentMethod: 'card',
+        ...extra,
+      });
     };
     const day = (month: string, d: number, hour = 12) => {
       const { start } = monthRange(month);
@@ -72,7 +101,9 @@ export async function seedDemo(userId: string, now = new Date()) {
     months.forEach((m, idx) => {
       const recurring = { isRecurring: true, recurringInterval: 'monthly' as const, paymentMethod: 'bank' };
       add('income', 'Salary', 'Monthly Salary — Northwind Labs', 6800, day(m, 1, 9), recurring);
-      if (rnd() < 0.7) add('income', 'Freelance', pick(['Brand identity project', 'Landing page build', 'UX audit']), between(450, 1400), day(m, 8 + Math.floor(rnd() * 15)), { paymentMethod: 'bank' });
+      if (rnd() < 0.7) {
+        add('income', 'Freelance', pick(['Brand identity project', 'Landing page build', 'UX audit']), between(450, 1400), day(m, 8 + Math.floor(rnd() * 15)), { paymentMethod: 'bank' });
+      }
       if (idx % 3 === 2) add('income', 'Investments', 'VOO quarterly dividend', between(95, 140), day(m, 20), { paymentMethod: 'bank' });
 
       add('expense', 'Housing', 'Apartment Rent', 1950, day(m, 3, 10), recurring);
@@ -83,8 +114,8 @@ export async function seedDemo(userId: string, now = new Date()) {
       add('expense', 'Entertainment', 'Spotify Family', 16.99, day(m, 16), recurring);
 
       const burst = (c: CatName, n: [number, number], amt: [number, number]) => {
-        const count = n[0] + Math.floor(rnd() * (n[1] - n[0] + 1));
-        for (let i = 0; i < count; i++) {
+        const countN = n[0] + Math.floor(rnd() * (n[1] - n[0] + 1));
+        for (let i = 0; i < countN; i++) {
           add('expense', c, pick(MERCHANTS[c]!), between(amt[0], amt[1]), day(m, 1 + Math.floor(rnd() * 28), 8 + Math.floor(rnd() * 12)), {
             paymentMethod: pick(['card', 'card', 'card', 'wallet', 'cash']),
           });
@@ -98,14 +129,11 @@ export async function seedDemo(userId: string, now = new Date()) {
       burst('Education', [0, 1], [25, 120]);
     });
 
-    // Loans with replayed payment history (payments on the 15th).
     const loanSpecs = [
       { name: 'Toyota Corolla Loan', lender: 'Chase Auto', loanType: 'auto' as const, principal: 24000, apr: 6.9, term: 60, monthsAgo: 14, category: 'Transport' as CatName },
       { name: 'Graduate Student Loan', lender: 'Sallie Mae', loanType: 'student' as const, principal: 38000, apr: 5.5, term: 120, monthsAgo: 30, category: 'Education' as CatName },
     ];
     const windowStart = monthRange(months[0]!).start;
-    // Replay each schedule in memory with client-side ids so everything is inserted in bulk
-    // (a handful of round trips instead of one per payment — matters on remote Postgres).
     const loanRows: (typeof loans.$inferInsert)[] = [];
     const paymentRows: (typeof loanPayments.$inferInsert)[] = [];
     for (const s of loanSpecs) {
@@ -118,17 +146,43 @@ export async function seedDemo(userId: string, now = new Date()) {
       while (due <= now && balance > 0) {
         const split = splitPayment(balance, s.apr, emi);
         const paymentId = randomUUID();
-        paymentRows.push({ id: paymentId, loanId, userId, amount: split.applied, principalPaid: split.principalPaid, interestPaid: split.interestPaid, paymentDate: due, note: 'Scheduled EMI' });
+        paymentRows.push({
+          id: paymentId,
+          ledgerId,
+          loanId,
+          userId: actorUserId,
+          amount: split.applied,
+          principalPaid: split.principalPaid,
+          interestPaid: split.interestPaid,
+          paymentDate: due,
+          note: 'Scheduled EMI',
+        });
         if (due >= windowStart) {
-          add('expense', s.category, `${s.name} payment`, split.applied, due, { loanPaymentId: paymentId, paymentMethod: 'bank', isRecurring: true, recurringInterval: 'monthly' });
+          add('expense', s.category, `${s.name} payment`, split.applied, due, {
+            loanPaymentId: paymentId,
+            paymentMethod: 'bank',
+            isRecurring: true,
+            recurringInterval: 'monthly',
+          });
         }
         balance = split.newBalance;
         due = addMonths(due, 1);
       }
       loanRows.push({
-        id: loanId, userId, name: s.name, lender: s.lender, loanType: s.loanType, principalAmount: s.principal,
-        remainingBalance: balance, interestRate: s.apr, monthlyPayment: emi, termMonths: s.term, startDate,
-        nextDueDate: balance > 0 ? due : null, status: balance <= 0 ? 'paid_off' : 'active',
+        id: loanId,
+        ledgerId,
+        userId: actorUserId,
+        name: s.name,
+        lender: s.lender,
+        loanType: s.loanType,
+        principalAmount: s.principal,
+        remainingBalance: balance,
+        interestRate: s.apr,
+        monthlyPayment: emi,
+        termMonths: s.term,
+        startDate,
+        nextDueDate: balance > 0 ? due : null,
+        status: balance <= 0 ? 'paid_off' : 'active',
       });
     }
     await tx.insert(loans).values(loanRows);
@@ -137,26 +191,56 @@ export async function seedDemo(userId: string, now = new Date()) {
 
     if (rows.length) await tx.insert(transactions).values(rows);
 
-    await tx.insert(assetsInvestments).values([
-      { userId, name: 'Vanguard S&P 500 ETF', symbol: 'VOO', assetClass: 'etf', quantity: 42, costBasis: 17800, currentValue: 21450 },
-      { userId, name: 'Apple Inc.', symbol: 'AAPL', assetClass: 'stock', quantity: 30, costBasis: 4900, currentValue: 6820 },
-      { userId, name: 'Bitcoin', symbol: 'BTC', assetClass: 'crypto', quantity: 0.15, costBasis: 6200, currentValue: 9300 },
-      { userId, name: 'High-Yield Savings', symbol: null, assetClass: 'cash', quantity: 1, costBasis: 18500, currentValue: 18500, notes: 'Emergency fund @ 4.3% APY' },
-      { userId, name: 'Gold Bullion (2 oz)', symbol: 'XAU', assetClass: 'gold', quantity: 2, costBasis: 3900, currentValue: 5200 },
-    ]);
+    const assetRows = await tx.insert(assetsInvestments).values([
+      { ledgerId, userId: actorUserId, name: 'Vanguard S&P 500 ETF', symbol: 'VOO', assetClass: 'etf', quantity: 42, costBasis: 17800, currentValue: 21450 },
+      { ledgerId, userId: actorUserId, name: 'Apple Inc.', symbol: 'AAPL', assetClass: 'stock', quantity: 30, costBasis: 4900, currentValue: 6820 },
+      { ledgerId, userId: actorUserId, name: 'Bitcoin', symbol: 'BTC', assetClass: 'crypto', quantity: 0.15, costBasis: 6200, currentValue: 9300 },
+      { ledgerId, userId: actorUserId, name: 'High-Yield Savings', symbol: null, assetClass: 'cash', quantity: 1, costBasis: 18500, currentValue: 18500, notes: 'Emergency fund @ 4.3% APY' },
+      { ledgerId, userId: actorUserId, name: 'Gold Bullion (2 oz)', symbol: 'XAU', assetClass: 'gold', quantity: 2, costBasis: 3900, currentValue: 5200 },
+    ]).returning();
+
+    // Six monthly valuations per asset, drifting up to today's value (deterministic, no RNG draw).
+    const drift: Record<string, number> = { etf: 0.02, stock: 0.03, crypto: 0.06, cash: 0.012, gold: 0.015 };
+    await tx.insert(assetValuations).values(
+      assetRows.flatMap((a) =>
+        months.map((m, i) => {
+          const back = months.length - 1 - i;
+          const wobble = back === 0 ? 0 : (((i * 7) % 3) - 1) * 0.01;
+          return {
+            ledgerId,
+            assetId: a.id,
+            month: m,
+            value: round2(a.currentValue * (1 - back * (drift[a.assetClass] ?? 0.02) + wobble)),
+            quantity: a.quantity,
+            costBasis: a.costBasis,
+            recordedAt: back === 0 ? now : new Date(monthRange(m).end.getTime() - 86_400_000),
+          };
+        }),
+      ),
+    );
 
     const month = currentMonth(now);
     await tx.insert(budgets).values([
-      { userId, categoryId: cat('Food & Dining'), month, limitAmount: 650 },
-      { userId, categoryId: cat('Shopping'), month, limitAmount: 300 },
-      { userId, categoryId: cat('Entertainment'), month, limitAmount: 150 },
+      { ledgerId, userId: actorUserId, categoryId: cat('Food & Dining'), month, limitAmount: 650 },
+      { ledgerId, userId: actorUserId, categoryId: cat('Shopping'), month, limitAmount: 300 },
+      { ledgerId, userId: actorUserId, categoryId: cat('Entertainment'), month, limitAmount: 150 },
     ]);
 
     await tx.insert(savingsGoals).values([
-      { userId, name: 'Emergency Fund', targetAmount: 25000, currentAmount: 18500, deadline: addMonths(now, 8), icon: 'shield', color: '#2DD4A0' },
-      { userId, name: 'Japan Trip', targetAmount: 6000, currentAmount: 2350, deadline: addMonths(now, 5), icon: 'plane', color: '#56CCF2' },
-      { userId, name: 'New Laptop', targetAmount: 2500, currentAmount: 1900, deadline: addMonths(now, 2), icon: 'laptop', color: '#E5C17B' },
+      { ledgerId, userId: actorUserId, name: 'Emergency Fund', targetAmount: 25000, currentAmount: 18500, deadline: addMonths(now, 8), icon: 'shield', color: '#2DD4A0' },
+      { ledgerId, userId: actorUserId, name: 'Japan Trip', targetAmount: 6000, currentAmount: 2350, deadline: addMonths(now, 5), icon: 'plane', color: '#56CCF2' },
+      { ledgerId, userId: actorUserId, name: 'New Laptop', targetAmount: 2500, currentAmount: 1900, deadline: addMonths(now, 2), icon: 'laptop', color: '#E5C17B' },
     ]);
+
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId,
+      action: 'ledger.demo_seeded',
+      entityType: 'ledger',
+      entityId: ledgerId,
+      summary: 'Reset ledger with 6-month demo data',
+      changes: { transactions: rows.length, loans: loanSpecs.length, assets: 5, budgets: 3, goals: 3 },
+    });
 
     return {
       months,

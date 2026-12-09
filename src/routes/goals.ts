@@ -5,7 +5,8 @@ import { getDb } from '../db/client.js';
 import { savingsGoals, type SavingsGoal } from '../db/schema.js';
 import { notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
-import { uid } from '../middleware/auth.js';
+import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
+import { diffFields, extractIdempotencyKey, recordAudit, runIdempotent } from '../services/audit.js';
 import { IdParam } from './categories.js';
 
 const Money = z.coerce.number().nonnegative().max(999_999_999_999).transform(round2);
@@ -50,12 +51,13 @@ export function goalProgress(g: SavingsGoal, now = new Date()) {
 }
 
 export const goalsRouter = Router();
+goalsRouter.use(enforceLedgerWriteRole);
 
 goalsRouter.get('/', async (req, res) => {
   const rows = await getDb()
     .select()
     .from(savingsGoals)
-    .where(eq(savingsGoals.userId, uid(req)))
+    .where(eq(savingsGoals.ledgerId, lid(req)))
     .orderBy(asc(savingsGoals.deadline), asc(savingsGoals.createdAt));
   const items = rows.map((g) => goalProgress(g));
   const totalTarget = round2(items.reduce((s, g) => s + g.targetAmount, 0));
@@ -65,24 +67,73 @@ goalsRouter.get('/', async (req, res) => {
 
 goalsRouter.post('/', async (req, res) => {
   const body = parse(CreateSchema, req.body);
-  const [row] = await getDb()
-    .insert(savingsGoals)
-    .values({ ...body, deadline: body.deadline ?? null, userId: uid(req) })
-    .returning();
-  res.status(201).json(goalProgress(row!));
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  const row = await getDb().transaction(async (tx) => {
+    const [created] = await tx
+      .insert(savingsGoals)
+      .values({ ...body, deadline: body.deadline ?? null, ledgerId, userId })
+      .returning();
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'goal.create',
+      entityType: 'goal',
+      entityId: created!.id,
+      summary: `Created goal ${created!.name} (${created!.targetAmount})`,
+      changes: { name: created!.name, targetAmount: created!.targetAmount, currentAmount: created!.currentAmount },
+    });
+    return created!;
+  });
+  res.status(201).json(goalProgress(row));
 });
 
 goalsRouter.patch('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
   const { contribute, ...rest } = parse(UpdateSchema, req.body);
-  const set: Record<string, unknown> = { ...rest };
-  if (contribute !== undefined) {
-    set.currentAmount = sql`greatest(0, ${savingsGoals.currentAmount} + ${contribute})`;
-  }
-  const where = and(eq(savingsGoals.id, id), eq(savingsGoals.userId, uid(req)));
-  const [row] = await getDb().update(savingsGoals).set(set).where(where).returning();
-  if (!row) throw notFound('Goal');
-  res.json(goalProgress(row));
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  const idempotencyKey = contribute !== undefined ? extractIdempotencyKey(req) : null;
+
+  const { statusCode, body } = await runIdempotent(
+    { ledgerId, actorUserId: userId, endpoint: `goal.patch:${id}`, key: idempotencyKey, payload: { contribute, ...rest }, statusCode: 200 },
+    async (tx) => {
+      const [before] = await tx
+        .select()
+        .from(savingsGoals)
+        .where(and(eq(savingsGoals.id, id), eq(savingsGoals.ledgerId, ledgerId)))
+        .for('update');
+      if (!before) throw notFound('Goal');
+
+      const set: Record<string, unknown> = { ...rest };
+      if (contribute !== undefined) {
+        set.currentAmount = sql`greatest(0, ${savingsGoals.currentAmount} + ${contribute})`;
+      }
+      const [after] = await tx
+        .update(savingsGoals)
+        .set(set)
+        .where(and(eq(savingsGoals.id, id), eq(savingsGoals.ledgerId, ledgerId)))
+        .returning();
+
+      const changes = diffFields(before, after!, ['name', 'targetAmount', 'currentAmount', 'deadline', 'icon', 'color']);
+      if (changes || contribute !== undefined) {
+        await recordAudit(tx, {
+          ledgerId,
+          actorUserId: userId,
+          action: contribute !== undefined ? 'goal.contribute' : 'goal.update',
+          entityType: 'goal',
+          entityId: id,
+          summary:
+            contribute !== undefined
+              ? `${contribute > 0 ? 'Added' : 'Withdrew'} ${Math.abs(contribute)} ${contribute > 0 ? 'to' : 'from'} ${after!.name}`
+              : `Updated goal ${after!.name}`,
+          changes: contribute !== undefined ? { contribute, currentAmount: [before.currentAmount, after!.currentAmount] } : changes,
+        });
+      }
+      return goalProgress(after!);
+    },
+  );
+  res.status(statusCode).json(body);
 });
 
 goalsRouter.post('/:id/contribute', async (req, res) => {
@@ -91,22 +142,60 @@ goalsRouter.post('/:id/contribute', async (req, res) => {
     z.object({ amount: z.coerce.number().refine((n) => n !== 0, 'amount must be non-zero').transform(round2) }),
     req.body,
   );
-  const [row] = await getDb()
-    .update(savingsGoals)
-    .set({ currentAmount: sql`greatest(0, ${savingsGoals.currentAmount} + ${amount})` })
-    .where(and(eq(savingsGoals.id, id), eq(savingsGoals.userId, uid(req))))
-    .returning();
-  if (!row) throw notFound('Goal');
-  res.json(goalProgress(row));
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  const idempotencyKey = extractIdempotencyKey(req);
+
+  const { statusCode, body } = await runIdempotent(
+    { ledgerId, actorUserId: userId, endpoint: `goal.contribute:${id}`, key: idempotencyKey, payload: { amount }, statusCode: 200 },
+    async (tx) => {
+      const [before] = await tx
+        .select()
+        .from(savingsGoals)
+        .where(and(eq(savingsGoals.id, id), eq(savingsGoals.ledgerId, ledgerId)))
+        .for('update');
+      if (!before) throw notFound('Goal');
+
+      const [after] = await tx
+        .update(savingsGoals)
+        .set({ currentAmount: sql`greatest(0, ${savingsGoals.currentAmount} + ${amount})` })
+        .where(and(eq(savingsGoals.id, id), eq(savingsGoals.ledgerId, ledgerId)))
+        .returning();
+
+      await recordAudit(tx, {
+        ledgerId,
+        actorUserId: userId,
+        action: 'goal.contribute',
+        entityType: 'goal',
+        entityId: id,
+        summary: `${amount > 0 ? 'Added' : 'Withdrew'} ${Math.abs(amount)} ${amount > 0 ? 'to' : 'from'} ${after!.name}`,
+        changes: { amount, currentAmount: [before.currentAmount, after!.currentAmount] },
+      });
+      return goalProgress(after!);
+    },
+  );
+  res.status(statusCode).json(body);
 });
 
 goalsRouter.delete('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
-  const [row] = await getDb()
-    .delete(savingsGoals)
-    .where(and(eq(savingsGoals.id, id), eq(savingsGoals.userId, uid(req))))
-    .returning({ id: savingsGoals.id });
-  if (!row) throw notFound('Goal');
+  const ledgerId = lid(req);
+  const userId = uid(req);
+  await getDb().transaction(async (tx) => {
+    const [row] = await tx
+      .delete(savingsGoals)
+      .where(and(eq(savingsGoals.id, id), eq(savingsGoals.ledgerId, ledgerId)))
+      .returning();
+    if (!row) throw notFound('Goal');
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'goal.delete',
+      entityType: 'goal',
+      entityId: id,
+      summary: `Deleted goal ${row.name}`,
+      changes: { name: row.name, currentAmount: row.currentAmount, targetAmount: row.targetAmount },
+    });
+  });
   res.status(204).end();
 });
-
