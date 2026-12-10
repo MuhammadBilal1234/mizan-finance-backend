@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, lt, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, isNull, lt, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client.js';
 import { accountMovements, accounts, transactions, type Account, type AccountKind } from '../db/schema.js';
@@ -94,7 +94,8 @@ const total = (expr: SQL) => sql<number>`coalesce(sum(${expr}), 0)`.mapWith(Numb
 /**
  * Signed money flows per (account, UTC month) for rows dated before `cutoff`, as three separate grouped
  * queries (transactions, movements in, movements out). They are never joined, so nothing fans out.
- * `only` restricts to one account; the default account also owns rows whose account_id is NULL.
+ * `only` restricts to one account; the default account also owns transactions whose account_id is NULL.
+ * A movement's NULL side (adjustments have one) belongs to no account, so those are left out.
  */
 async function loadFlows(
   db: Tx,
@@ -131,7 +132,7 @@ async function loadFlows(
         and(
           eq(accountMovements.ledgerId, ledgerId),
           lt(accountMovements.date, cutoff),
-          only ? eq(accountMovements.toAccountId, only.id) : undefined,
+          only ? eq(accountMovements.toAccountId, only.id) : isNotNull(accountMovements.toAccountId),
         ),
       )
       .groupBy(accountMovements.toAccountId, inMonth),
@@ -142,7 +143,7 @@ async function loadFlows(
         and(
           eq(accountMovements.ledgerId, ledgerId),
           lt(accountMovements.date, cutoff),
-          only ? eq(accountMovements.fromAccountId, only.id) : undefined,
+          only ? eq(accountMovements.fromAccountId, only.id) : isNotNull(accountMovements.fromAccountId),
         ),
       )
       .groupBy(accountMovements.fromAccountId, inMonth),

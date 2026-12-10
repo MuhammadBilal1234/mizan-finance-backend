@@ -151,6 +151,14 @@ describe('accounts and balances', () => {
     await owner.post(`${A}/${def.id}/balance`, { balance: 900 });
     const act = (await owner.get(`${A}/${def.id}/activity`)).body.items;
     expect(act.filter((i: Json) => i.kind === 'adjustment').map((i: Json) => i.delta).sort()).toEqual([-300, 200]);
+    expect(await bal(owner, def.id)).toBe(900);
+
+    // An adjustment only moves its own account: its empty side must not land on the default one.
+    const other = await mk(owner, 'Other', 'bank', 100);
+    await owner.post(`${A}/${other.id}/balance`, { balance: 120 });
+    await owner.post(`${A}/${other.id}/balance`, { balance: 70 });
+    expect(await bal(owner, other.id)).toBe(70);
+    expect(await bal(owner, def.id)).toBe(900);
   });
 
   it('honours the asOf cutoff (rows before the day after asOf count)', async () => {
