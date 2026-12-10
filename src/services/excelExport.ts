@@ -179,6 +179,8 @@ export async function buildWorkbookBuffer({ data, period, netWorth, generatedAt 
 
   const catName = new Map(data.categories.map((c) => [c.id, c.name]));
   const loanName = new Map(data.loans.map((l) => [l.id, l.name]));
+  const accountName = new Map(data.accounts.map((a) => [a.id, a.name]));
+  const defaultAccountName = data.accounts.find((a) => a.isDefault)?.name ?? '';
 
   // In-memory monthly cashflow and per-category spend (transactions are already period-filtered).
   const flow = new Map(period.months.map((m) => [m, { income: 0, expense: 0 }]));
@@ -266,6 +268,7 @@ export async function buildWorkbookBuffer({ data, period, netWorth, generatedAt 
       { header: 'Recurring' },
       { header: 'Added by' },
       { header: 'Note' },
+      { header: 'Account' },
     ]);
     t.grouped(
       groupBy(data.transactions, (x) => monthKey(x.date)).map(([m, rows]) => ({
@@ -282,6 +285,8 @@ export async function buildWorkbookBuffer({ data, period, netWorth, generatedAt 
           x.isRecurring ? cap(x.recurringInterval ?? 'yes') : 'No',
           x.createdByName,
           x.note,
+          // NULL account_id means the ledger's default account.
+          x.accountId ? (accountName.get(x.accountId) ?? '') : defaultAccountName,
         ]),
       })),
       [7],
@@ -491,6 +496,36 @@ export async function buildWorkbookBuffer({ data, period, netWorth, generatedAt 
   {
     const t = table(wb, 'Categories', [{ header: 'Name' }, { header: 'Type' }, { header: 'Default' }, { header: 'Icon' }, { header: 'Color' }]);
     for (const c of data.categories) t.add([c.name, cap(c.type), c.isDefault ? 'Yes' : 'No', c.icon, c.color]);
+    t.done();
+  }
+
+  // 11. Accounts (balances are current, not period-filtered)
+  {
+    const t = table(wb, 'Accounts', [
+      { header: 'Name' },
+      { header: 'Type' },
+      { header: 'Balance', fmt: money, signed: true },
+      { header: 'Status' },
+    ]);
+    for (const a of data.accounts) {
+      t.add([a.name, cap(a.kind), a.openingBalance === null ? 'Not confirmed' : a.balance, a.archivedAt ? 'Archived' : 'Active']);
+    }
+    t.done();
+  }
+
+  // 12. Transfers and balance adjustments
+  {
+    const t = table(wb, 'Transfers', [
+      { header: 'Date', fmt: DATE },
+      { header: 'Type' },
+      { header: 'From' },
+      { header: 'To' },
+      { header: 'Amount', fmt: money },
+      { header: 'Note' },
+    ]);
+    for (const m of data.accountMovements) {
+      t.add([m.date, cap(m.kind), m.fromAccountName ?? '', m.toAccountName ?? '', m.amount, m.note ?? '']);
+    }
     t.done();
   }
 

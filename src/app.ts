@@ -8,6 +8,7 @@ import { env } from './config/env.js';
 import { getDb } from './db/client.js';
 import { attachPersonalLedger, requireAuth } from './middleware/auth.js';
 import { errorHandler, notFoundHandler } from './middleware/errors.js';
+import { accountsRouter } from './routes/accounts.js';
 import { analyticsRouter } from './routes/analytics.js';
 import { assetsRouter } from './routes/assets.js';
 import { budgetsRouter } from './routes/budgets.js';
@@ -18,6 +19,7 @@ import { ledgersRouter } from './routes/ledgers.js';
 import { loansRouter } from './routes/loans.js';
 import { meRouter } from './routes/me.js';
 import { transactionsRouter } from './routes/transactions.js';
+import { transfersRouter } from './routes/transfers.js';
 
 const startedAt = Date.now();
 
@@ -69,6 +71,8 @@ export function createApp() {
   const personal = Router();
   personal.use(attachPersonalLedger);
   personal.use('/categories', categoriesRouter);
+  personal.use('/accounts', accountsRouter);
+  personal.use('/transfers', transfersRouter);
   personal.use('/transactions', transactionsRouter);
   personal.use('/budgets', budgetsRouter);
   personal.use('/loans', loansRouter);

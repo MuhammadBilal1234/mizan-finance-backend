@@ -2,26 +2,31 @@ import { and, count, desc, eq, gte, ilike, lt, or, sql, type SQL } from 'drizzle
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/client.js';
-import { categories, transactions, users } from '../db/schema.js';
+import { categories, transactions, users, type Transaction } from '../db/schema.js';
 import { MonthSchema, monthRange } from '../lib/dates.js';
-import { notFound, parse } from '../lib/http.js';
+import { HttpError, notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
 import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
+import { paymentMethodForKind, resolveAccount } from '../services/accounts.js';
 import { diffFields, recordAudit, type Tx } from '../services/audit.js';
 import { assertCategory, IdParam } from './categories.js';
 
+const PaymentMethod = z.enum(['card', 'cash', 'bank', 'wallet', 'other']);
 const Amount = z.coerce.number().positive().max(999_999_999_999).transform(round2);
 
 const CreateSchema = z.object({
+  id: z.string().uuid().optional(),
   type: z.enum(['expense', 'income']),
   amount: Amount,
   title: z.string().trim().min(1).max(120),
   note: z.string().trim().max(1000).nullish(),
   categoryId: z.string().uuid().nullish(),
-  paymentMethod: z.enum(['card', 'cash', 'bank', 'wallet', 'other']).default('card'),
+  paymentMethod: PaymentMethod.optional(),
+  accountId: z.string().uuid().nullish(),
   date: z.coerce.date().default(() => new Date()),
   isRecurring: z.boolean().default(false),
   recurringInterval: z.enum(['monthly', 'weekly', 'yearly']).nullish(),
+  updatedAt: z.coerce.date().optional(),
 });
 
 const UpdateSchema = z
@@ -31,13 +36,18 @@ const UpdateSchema = z
     title: z.string().trim().min(1).max(120),
     note: z.string().trim().max(1000).nullable(),
     categoryId: z.string().uuid().nullable(),
-    paymentMethod: z.enum(['card', 'cash', 'bank', 'wallet', 'other']),
+    paymentMethod: PaymentMethod,
+    accountId: z.string().uuid().nullable(),
     date: z.coerce.date(),
     isRecurring: z.boolean(),
     recurringInterval: z.enum(['monthly', 'weekly', 'yearly']).nullable(),
+    updatedAt: z.coerce.date(),
   })
   .partial()
-  .refine((o) => Object.keys(o).length > 0, 'No fields to update');
+  .refine(
+    (o) => Object.keys(o).some((k) => k !== 'updatedAt' && o[k as keyof typeof o] !== undefined),
+    'No fields to update',
+  );
 
 const ListQuery = z.object({
   month: MonthSchema.optional(),
@@ -60,6 +70,7 @@ export const txColumns = {
   isRecurring: transactions.isRecurring,
   recurringInterval: transactions.recurringInterval,
   loanPaymentId: transactions.loanPaymentId,
+  accountId: transactions.accountId,
   categoryId: transactions.categoryId,
   categoryName: categories.name,
   categoryIcon: categories.icon,
@@ -67,6 +78,7 @@ export const txColumns = {
   createdByUserId: transactions.userId,
   createdByName: sql<string | null>`coalesce(nullif(trim(${users.fullName}), ''), split_part(${users.email}, '@', 1))`,
   createdAt: transactions.createdAt,
+  updatedAt: transactions.updatedAt,
 };
 
 export const transactionsRouter = Router();
@@ -121,46 +133,177 @@ transactionsRouter.get('/:id', async (req, res) => {
   res.json(row);
 });
 
+function clampStamp(clientUpdatedAt?: Date, now = new Date()): Date {
+  if (!clientUpdatedAt) return now;
+  return clientUpdatedAt.getTime() > now.getTime() ? now : clientUpdatedAt;
+}
+
+interface TransactionPatchFields {
+  type?: 'expense' | 'income';
+  amount?: number;
+  title?: string;
+  note?: string | null;
+  categoryId?: string | null;
+  paymentMethod?: 'card' | 'cash' | 'bank' | 'wallet' | 'other';
+  /** Already resolved: a real account id, never null. */
+  accountId?: string;
+  date?: Date;
+  isRecurring?: boolean;
+  recurringInterval?: 'monthly' | 'weekly' | 'yearly' | null;
+}
+
+async function applyTransactionUpdate(
+  tx: Tx,
+  current: Transaction,
+  patchFields: TransactionPatchFields,
+  stamp: Date,
+  ledgerId: string,
+  userId: string,
+): Promise<void> {
+  const nextType = patchFields.type ?? current.type;
+  const nextCategory = patchFields.categoryId === undefined ? current.categoryId : patchFields.categoryId;
+  if (nextCategory && (patchFields.categoryId !== undefined || patchFields.type !== undefined)) {
+    await assertCategory(ledgerId, nextCategory, nextType, tx);
+  }
+  const patch: TransactionPatchFields & { updatedAt: Date } = {
+    ...patchFields,
+    updatedAt: stamp,
+  };
+  if (patch.isRecurring === false) patch.recurringInterval = null;
+  if (patch.isRecurring === true && !patch.recurringInterval && !current.recurringInterval) {
+    patch.recurringInterval = 'monthly';
+  }
+  const [next] = await tx
+    .update(transactions)
+    .set(patch)
+    .where(and(eq(transactions.id, current.id), eq(transactions.ledgerId, ledgerId)))
+    .returning();
+  const changes = diffFields(current, next!, [
+    'type',
+    'amount',
+    'title',
+    'categoryId',
+    'paymentMethod',
+    'accountId',
+    'date',
+    'isRecurring',
+    'recurringInterval',
+  ]);
+  const finalChanges: Record<string, unknown> | null =
+    current.note !== next!.note
+      ? { ...(changes ?? {}), note: ['changed', 'changed'] }
+      : changes;
+  if (finalChanges) {
+    await recordAudit(tx, {
+      ledgerId,
+      actorUserId: userId,
+      action: 'transaction.update',
+      entityType: 'transaction',
+      entityId: current.id,
+      summary: `Updated ${next!.title}`,
+      changes: finalChanges,
+    });
+  }
+}
+
 transactionsRouter.post('/', async (req, res) => {
   const body = parse(CreateSchema, req.body);
   const ledgerId = lid(req);
   const userId = uid(req);
-  const created = await getDb().transaction(async (tx) => {
+  const result = await getDb().transaction(async (tx) => {
+    const stamp = clampStamp(body.updatedAt);
     if (body.categoryId) await assertCategory(ledgerId, body.categoryId, body.type, tx);
+    const account = await resolveAccount(tx, ledgerId, body.accountId, userId);
+    // Explicit payment method wins; otherwise follow an explicitly chosen account.
+    const derivedMethod = body.accountId ? paymentMethodForKind(account.kind) : undefined;
     const [row] = await tx
       .insert(transactions)
       .values({
-        ...body,
-        ledgerId,
-        userId,
+        ...(body.id ? { id: body.id } : {}),
+        type: body.type,
+        amount: body.amount,
+        title: body.title,
         note: body.note ?? null,
         categoryId: body.categoryId ?? null,
+        paymentMethod: body.paymentMethod ?? derivedMethod ?? 'card',
+        accountId: account.id,
+        date: body.date,
+        isRecurring: body.isRecurring,
         recurringInterval: body.isRecurring ? (body.recurringInterval ?? 'monthly') : null,
+        ledgerId,
+        userId,
+        updatedAt: stamp,
       })
+      .onConflictDoNothing({ target: transactions.id })
       .returning();
-    await recordAudit(tx, {
-      ledgerId,
-      actorUserId: userId,
-      action: 'transaction.create',
-      entityType: 'transaction',
-      entityId: row!.id,
-      summary: `Added ${row!.title} (${row!.amount})`,
-      changes: {
-        type: row!.type,
-        title: row!.title,
-        amount: row!.amount,
-        date: row!.date.toISOString(),
-        paymentMethod: row!.paymentMethod,
-      },
-    });
-    return fetchOne(ledgerId, row!.id, tx);
+
+    if (row) {
+      await recordAudit(tx, {
+        ledgerId,
+        actorUserId: userId,
+        action: 'transaction.create',
+        entityType: 'transaction',
+        entityId: row.id,
+        summary: `Added ${row.title} (${row.amount})`,
+        changes: {
+          type: row.type,
+          title: row.title,
+          amount: row.amount,
+          date: row.date.toISOString(),
+          paymentMethod: row.paymentMethod,
+          accountId: row.accountId,
+        },
+      });
+      return { status: 201 as const, body: await fetchOne(ledgerId, row.id, tx) };
+    }
+
+    const [mine] = await tx
+      .select()
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.id, body.id!),
+          eq(transactions.ledgerId, ledgerId),
+          eq(transactions.userId, userId),
+        ),
+      )
+      .for('update');
+
+    if (!mine) {
+      throw new HttpError(409, 'Transaction id unavailable', { code: 'ID_CONFLICT' });
+    }
+
+    if (stamp.getTime() > mine.updatedAt.getTime()) {
+      await applyTransactionUpdate(
+        tx,
+        mine,
+        {
+          type: body.type,
+          amount: body.amount,
+          title: body.title,
+          note: body.note ?? null,
+          categoryId: body.categoryId ?? null,
+          paymentMethod: body.paymentMethod ?? derivedMethod,
+          // An omitted accountId keeps the current account.
+          accountId: body.accountId === undefined ? undefined : account.id,
+          date: body.date,
+          isRecurring: body.isRecurring,
+          recurringInterval: body.isRecurring ? (body.recurringInterval ?? 'monthly') : null,
+        },
+        stamp,
+        ledgerId,
+        userId,
+      );
+    }
+
+    return { status: 200 as const, body: await fetchOne(ledgerId, mine.id, tx) };
   });
-  res.status(201).json(created);
+  res.status(result.status).json(result.body);
 });
 
 transactionsRouter.patch('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
-  const body = parse(UpdateSchema, req.body);
+  const { updatedAt: clientUpdatedAt, ...patchFields } = parse(UpdateSchema, req.body);
   const ledgerId = lid(req);
   const userId = uid(req);
   const updated = await getDb().transaction(async (tx) => {
@@ -169,47 +312,27 @@ transactionsRouter.patch('/:id', async (req, res) => {
       .from(transactions)
       .where(and(eq(transactions.id, id), eq(transactions.ledgerId, ledgerId)))
       .for('update');
-    if (!current) throw notFound('Transaction');
-    const nextType = body.type ?? current.type;
-    const nextCategory = body.categoryId === undefined ? current.categoryId : body.categoryId;
-    if (nextCategory && (body.categoryId !== undefined || body.type !== undefined)) {
-      await assertCategory(ledgerId, nextCategory, nextType, tx);
+    if (!current) {
+      throw new HttpError(404, 'Transaction not found', { code: 'TRANSACTION_NOT_FOUND' });
     }
-    const patch = { ...body };
-    if (patch.isRecurring === false) patch.recurringInterval = null;
-    if (patch.isRecurring === true && !patch.recurringInterval && !current.recurringInterval) {
-      patch.recurringInterval = 'monthly';
+    const now = new Date();
+    let stamp: Date;
+    if (clientUpdatedAt) {
+      stamp = clampStamp(clientUpdatedAt, now);
+      if (stamp.getTime() < current.updatedAt.getTime()) {
+        return fetchOne(ledgerId, id, tx);
+      }
+    } else {
+      stamp = now;
     }
-    const [next] = await tx
-      .update(transactions)
-      .set(patch)
-      .where(and(eq(transactions.id, id), eq(transactions.ledgerId, ledgerId)))
-      .returning();
-    const changes = diffFields(current, next!, [
-      'type',
-      'amount',
-      'title',
-      'categoryId',
-      'paymentMethod',
-      'date',
-      'isRecurring',
-      'recurringInterval',
-    ]);
-    const finalChanges: Record<string, unknown> | null =
-      current.note !== next!.note
-        ? { ...(changes ?? {}), note: ['changed', 'changed'] }
-        : changes;
-    if (finalChanges) {
-      await recordAudit(tx, {
-        ledgerId,
-        actorUserId: userId,
-        action: 'transaction.update',
-        entityType: 'transaction',
-        entityId: id,
-        summary: `Updated ${next!.title}`,
-        changes: finalChanges,
-      });
+    const { accountId, ...rest } = patchFields;
+    const fields: TransactionPatchFields = rest;
+    if (accountId !== undefined) {
+      const account = await resolveAccount(tx, ledgerId, accountId, userId);
+      fields.accountId = account.id;
+      fields.paymentMethod ??= paymentMethodForKind(account.kind);
     }
+    await applyTransactionUpdate(tx, current, fields, stamp, ledgerId, userId);
     return fetchOne(ledgerId, id, tx);
   });
   res.json(updated);

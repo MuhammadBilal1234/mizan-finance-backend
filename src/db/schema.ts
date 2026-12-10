@@ -156,6 +156,78 @@ export const categories = pgTable(
   ],
 );
 
+export const ACCOUNT_KINDS = ['cash', 'bank', 'wallet', 'credit_card', 'other'] as const;
+export type AccountKind = (typeof ACCOUNT_KINDS)[number];
+
+/** Balance is never stored: opening_balance + transactions + movements. NULL opening = not yet confirmed. */
+export const accounts = pgTable(
+  'accounts',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    ledgerId: uuid('ledger_id')
+      .notNull()
+      .references(() => ledgers.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    name: text('name').notNull(),
+    kind: text('kind', { enum: ACCOUNT_KINDS }).notNull(),
+    openingBalance: money('opening_balance'),
+    isDefault: boolean('is_default').notNull().default(false),
+    sourceAssetId: uuid('source_asset_id').references(() => assetsInvestments.id, { onDelete: 'set null' }),
+    archivedAt: ts('archived_at'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+    updatedAt: ts('updated_at').notNull().defaultNow(),
+  },
+  (t) => [
+    check('accounts_kind_check', sql`${t.kind} in ('cash', 'bank', 'wallet', 'credit_card', 'other')`),
+    uniqueIndex('accounts_ledger_id_uq').on(t.ledgerId, t.id),
+    uniqueIndex('accounts_ledger_name_uq')
+      .on(t.ledgerId, sql`lower(${t.name})`)
+      .where(sql`${t.archivedAt} is null`),
+    uniqueIndex('accounts_ledger_default_uq')
+      .on(t.ledgerId)
+      .where(sql`${t.isDefault}`),
+  ],
+);
+
+/** Transfers between accounts and balance adjustments; kept out of `transactions` so reports ignore them. */
+export const accountMovements = pgTable(
+  'account_movements',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    ledgerId: uuid('ledger_id')
+      .notNull()
+      .references(() => ledgers.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    kind: text('kind', { enum: ['transfer', 'adjustment'] }).notNull(),
+    fromAccountId: uuid('from_account_id'),
+    toAccountId: uuid('to_account_id'),
+    amount: money('amount').notNull(),
+    note: text('note'),
+    date: ts('date').notNull(),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      name: 'account_movements_from_fk',
+      columns: [t.ledgerId, t.fromAccountId],
+      foreignColumns: [accounts.ledgerId, accounts.id],
+    }).onDelete('no action'),
+    foreignKey({
+      name: 'account_movements_to_fk',
+      columns: [t.ledgerId, t.toAccountId],
+      foreignColumns: [accounts.ledgerId, accounts.id],
+    }).onDelete('no action'),
+    check('account_movements_kind_check', sql`${t.kind} in ('transfer', 'adjustment')`),
+    check('account_movements_amount_check', sql`${t.amount} > 0`),
+    check(
+      'account_movements_shape_check',
+      sql`(${t.kind} = 'transfer' and ${t.fromAccountId} is not null and ${t.toAccountId} is not null and ${t.fromAccountId} <> ${t.toAccountId})
+        or (${t.kind} = 'adjustment' and (${t.fromAccountId} is null) <> (${t.toAccountId} is null))`,
+    ),
+    index('account_movements_ledger_date_idx').on(t.ledgerId, t.date),
+  ],
+);
+
 export const transactions = pgTable(
   'transactions',
   {
@@ -174,11 +246,20 @@ export const transactions = pgTable(
     isRecurring: boolean('is_recurring').notNull().default(false),
     recurringInterval: text('recurring_interval', { enum: ['monthly', 'weekly', 'yearly'] }),
     loanPaymentId: uuid('loan_payment_id'),
+    /** NULL means the ledger's default account. */
+    accountId: uuid('account_id'),
     createdAt: ts('created_at').notNull().defaultNow(),
+    updatedAt: ts('updated_at').notNull().defaultNow(),
   },
   (t) => [
     index('transactions_ledger_date_idx').on(t.ledgerId, t.date),
     index('transactions_ledger_category_idx').on(t.ledgerId, t.categoryId),
+    foreignKey({
+      name: 'transactions_ledger_account_fk',
+      columns: [t.ledgerId, t.accountId],
+      foreignColumns: [accounts.ledgerId, accounts.id],
+    }).onDelete('no action'),
+    index('transactions_ledger_account_idx').on(t.ledgerId, t.accountId),
   ],
 );
 
@@ -418,6 +499,8 @@ export type LedgerMember = typeof ledgerMembers.$inferSelect;
 export type LedgerInvite = typeof ledgerInvites.$inferSelect;
 export type AuditEvent = typeof auditEvents.$inferSelect;
 export type Category = typeof categories.$inferSelect;
+export type Account = typeof accounts.$inferSelect;
+export type AccountMovement = typeof accountMovements.$inferSelect;
 export type Transaction = typeof transactions.$inferSelect;
 export type Budget = typeof budgets.$inferSelect;
 export type Loan = typeof loans.$inferSelect;

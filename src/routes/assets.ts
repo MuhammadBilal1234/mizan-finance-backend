@@ -7,7 +7,7 @@ import { notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
 import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
 import { diffFields, recordAudit } from '../services/audit.js';
-import { upsertValuation } from '../services/valuations.js';
+import { disposeAsset, upsertValuation } from '../services/valuations.js';
 import { IdParam } from './categories.js';
 
 const Money = z.coerce.number().nonnegative().max(999_999_999_999).transform(round2);
@@ -170,26 +170,6 @@ assetsRouter.delete('/:id', async (req, res) => {
   const { id } = parse(IdParam, req.params);
   const ledgerId = lid(req);
   const userId = uid(req);
-  await getDb().transaction(async (tx) => {
-    // Soft-dispose: keeps the asset's valuation history for reports and the net-worth trend.
-    const now = new Date();
-    const [before] = await tx.select().from(assetsInvestments).where(activeAsset(id, ledgerId)).for('update');
-    if (!before) throw notFound('Asset');
-    const [row] = await tx
-      .update(assetsInvestments)
-      .set({ disposedAt: now, currentValue: 0, lastValuedAt: now })
-      .where(activeAsset(id, ledgerId))
-      .returning();
-    await upsertValuation(tx, { ...row!, quantity: 0, costBasis: 0 }, now);
-    await recordAudit(tx, {
-      ledgerId,
-      actorUserId: userId,
-      action: 'asset.delete',
-      entityType: 'asset',
-      entityId: id,
-      summary: `Deleted asset ${before.name}`,
-      changes: { name: before.name, currentValue: before.currentValue },
-    });
-  });
+  await getDb().transaction((tx) => disposeAsset(tx, ledgerId, userId, id));
   res.status(204).end();
 });

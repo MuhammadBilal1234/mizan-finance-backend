@@ -7,6 +7,7 @@ import { addMonths } from '../lib/dates.js';
 import { HttpError, notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
 import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
+import { paymentMethodForKind, resolveAccount } from '../services/accounts.js';
 import { diffFields, extractIdempotencyKey, recordAudit, runIdempotent, type Tx } from '../services/audit.js';
 import { amortizedPayment, simulateExtraPayment, simulatePayoff, splitPayment } from '../services/loanMath.js';
 import { assertCategory, IdParam } from './categories.js';
@@ -57,7 +58,9 @@ const PaymentSchema = z.object({
   isExtra: z.boolean().default(false),
   recordAsExpense: z.boolean().default(false),
   categoryId: z.string().uuid().nullish(),
-  paymentMethod: z.enum(['card', 'cash', 'bank', 'wallet', 'other']).default('bank'),
+  paymentMethod: z.enum(['card', 'cash', 'bank', 'wallet', 'other']).optional(),
+  /** Account the expense is paid from; defaults to the ledger's default account. */
+  accountId: z.string().uuid().nullish(),
 });
 
 /** First due date strictly after `now`, stepping monthly from the start date. */
@@ -295,6 +298,7 @@ loansRouter.post('/:id/payments', async (req, res) => {
 
       let transaction = null;
       if (body.recordAsExpense) {
+        const account = await resolveAccount(tx, ledgerId, body.accountId, userId);
         [transaction] = await tx
           .insert(transactions)
           .values({
@@ -305,7 +309,8 @@ loansRouter.post('/:id/payments', async (req, res) => {
             title: `${loan.name} payment`,
             note: body.note ?? `Principal ${split.principalPaid} · Interest ${split.interestPaid}`,
             categoryId: body.categoryId ?? null,
-            paymentMethod: body.paymentMethod,
+            paymentMethod: body.paymentMethod ?? (body.accountId ? paymentMethodForKind(account.kind) : 'bank'),
+            accountId: account.id,
             date: body.paymentDate,
             loanPaymentId: payment!.id,
           })

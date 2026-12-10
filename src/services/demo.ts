@@ -3,6 +3,8 @@ import { count, eq } from 'drizzle-orm';
 import { getDb } from '../db/client.js';
 import { DEFAULT_CATEGORIES } from '../db/defaults.js';
 import {
+  accountMovements,
+  accounts,
   assetValuations,
   assetsInvestments,
   budgets,
@@ -59,7 +61,10 @@ export async function seedDemo(ledgerId: string, actorUserId: string, now = new 
     }
 
     // Reset: wipe this ledger's data (payments cascade from loans) and restore default categories.
+    // Movements and transactions reference accounts, so they go first.
+    await tx.delete(accountMovements).where(eq(accountMovements.ledgerId, ledgerId));
     await tx.delete(transactions).where(eq(transactions.ledgerId, ledgerId));
+    await tx.delete(accounts).where(eq(accounts.ledgerId, ledgerId));
     await tx.delete(budgets).where(eq(budgets.ledgerId, ledgerId));
     await tx.delete(loans).where(eq(loans.ledgerId, ledgerId));
     await tx.delete(assetsInvestments).where(eq(assetsInvestments.ledgerId, ledgerId));
@@ -189,7 +194,34 @@ export async function seedDemo(ledgerId: string, actorUserId: string, now = new 
     if (paymentRows.length) await tx.insert(loanPayments).values(paymentRows);
     const paymentCount = paymentRows.length;
 
+    // Accounts: transactions follow their payment method; opening balances are solved so today's balances are tidy.
+    const acct = { main: randomUUID(), cash: randomUUID(), card: randomUUID() };
+    const accountFor = (method: string | undefined) => (method === 'cash' ? acct.cash : method === 'card' ? acct.card : acct.main);
+    for (const r of rows) r.accountId = accountFor(r.paymentMethod);
+    const transfers: (typeof accountMovements.$inferInsert)[] = [];
+    for (const m of months) {
+      const move = (from: string, to: string, amount: number, d: number, note: string) => {
+        const date = day(m, d, 11);
+        if (date <= now) transfers.push({ ledgerId, userId: actorUserId, kind: 'transfer', fromAccountId: from, toAccountId: to, amount, note, date });
+      };
+      move(acct.main, acct.cash, 200, 5, 'ATM withdrawal');
+      move(acct.main, acct.card, 900, 25, 'Card bill payment');
+    }
+    const flow = new Map<string, number>();
+    const bump = (id: string, n: number) => flow.set(id, (flow.get(id) ?? 0) + n);
+    for (const r of rows) bump(r.accountId!, r.type === 'income' ? r.amount : -r.amount);
+    for (const t of transfers) {
+      bump(t.fromAccountId!, -t.amount);
+      bump(t.toAccountId!, t.amount);
+    }
+    const opening = (id: string, target: number) => round2(target - (flow.get(id) ?? 0));
+    await tx.insert(accounts).values([
+      { id: acct.main, ledgerId, userId: actorUserId, name: 'Main account', kind: 'bank', isDefault: true, openingBalance: opening(acct.main, 4850), createdAt: now },
+      { id: acct.cash, ledgerId, userId: actorUserId, name: 'Cash', kind: 'cash', openingBalance: opening(acct.cash, 140), createdAt: new Date(now.getTime() + 1) },
+      { id: acct.card, ledgerId, userId: actorUserId, name: 'Credit card', kind: 'credit_card', openingBalance: opening(acct.card, -620), createdAt: new Date(now.getTime() + 2) },
+    ]);
     if (rows.length) await tx.insert(transactions).values(rows);
+    if (transfers.length) await tx.insert(accountMovements).values(transfers);
 
     const assetRows = await tx.insert(assetsInvestments).values([
       { ledgerId, userId: actorUserId, name: 'Vanguard S&P 500 ETF', symbol: 'VOO', assetClass: 'etf', quantity: 42, costBasis: 17800, currentValue: 21450 },
@@ -248,6 +280,8 @@ export async function seedDemo(ledgerId: string, actorUserId: string, now = new 
       transactions: rows.length,
       loans: loanSpecs.length,
       loanPayments: paymentCount,
+      accounts: 3,
+      transfers: transfers.length,
       assets: 5,
       budgets: 3,
       goals: 3,

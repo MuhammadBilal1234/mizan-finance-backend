@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import { DEMO_USER_ID } from '../config/env.js';
 import { getDb } from '../db/client.js';
 import { DEFAULT_CATEGORIES } from '../db/defaults.js';
-import { categories, ledgerMembers, ledgers, users } from '../db/schema.js';
+import { accounts, categories, ledgerMembers, ledgers, users } from '../db/schema.js';
 
 export interface ProvisionProfile {
   email?: string | null;
@@ -100,6 +100,7 @@ export async function ensureUser(
       await tx
         .insert(categories)
         .values(DEFAULT_CATEGORIES.map((c) => ({ ...c, ledgerId, userId, isDefault: true })));
+      await tx.insert(accounts).values({ ledgerId, userId, name: 'Main account', kind: 'bank', isDefault: true });
       return { userId, personalLedgerId: ledgerId };
     }
 

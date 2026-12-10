@@ -1,9 +1,11 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { getDb } from '../db/client.js';
 import { assetsInvestments, assetValuations, loanPayments, loans, type Asset, type Loan } from '../db/schema.js';
+import { notFound } from '../lib/http.js';
 import { currentMonth, monthIndex, monthKey, monthRange } from '../lib/dates.js';
 import { round2 } from '../lib/money.js';
-import type { Tx } from './audit.js';
+import { accountSeries } from './accounts.js';
+import { recordAudit, type Tx } from './audit.js';
 
 /** Records the asset's current state as this UTC month's valuation (latest write in the month wins). */
 export async function upsertValuation(
@@ -74,7 +76,7 @@ export interface NetWorthPoint {
 export async function netWorthSeries(ledgerId: string, months: string[], now = new Date()): Promise<NetWorthPoint[]> {
   if (months.length === 0) return [];
   const db = getDb();
-  const [vals, allLoans, pays] = await Promise.all([
+  const [vals, allLoans, pays, accounts] = await Promise.all([
     db
       .select({ assetId: assetValuations.assetId, month: assetValuations.month, value: assetValuations.value, assetClass: assetsInvestments.assetClass })
       .from(assetValuations)
@@ -85,12 +87,50 @@ export async function netWorthSeries(ledgerId: string, months: string[], now = n
       .select({ loanId: loanPayments.loanId, principalPaid: loanPayments.principalPaid, paymentDate: loanPayments.paymentDate })
       .from(loanPayments)
       .where(eq(loanPayments.ledgerId, ledgerId)),
+    accountSeries(ledgerId, months, now),
   ]);
-  const assets = carryForwardTotals(vals, months);
-  const liquid = carryForwardTotals(vals.filter((v) => v.assetClass === 'cash'), months);
+  // Assets converted into an account are carried by the account, so their own history is skipped.
+  const own = vals.filter((v) => !accounts.sourceAssetIds.has(v.assetId));
+  const assets = carryForwardTotals(own, months);
+  const liquid = carryForwardTotals(own.filter((v) => v.assetClass === 'cash'), months);
   return months.map((month, i) => {
-    const totalAssets = assets[i]!;
-    const totalLiabilities = round2(allLoans.reduce((s, l) => s + loanBalanceAt(l, pays, month, now), 0));
-    return { month, totalAssets, totalLiabilities, liquidAssets: liquid[i]!, netWorth: round2(totalAssets - totalLiabilities) };
+    const acct = accounts.points[i]!;
+    const totalAssets = round2(assets[i]! + acct.assets);
+    const loanLiabilities = round2(allLoans.reduce((s, l) => s + loanBalanceAt(l, pays, month, now), 0));
+    const totalLiabilities = round2(loanLiabilities + acct.liabilities);
+    return {
+      month,
+      totalAssets,
+      totalLiabilities,
+      liquidAssets: round2(liquid[i]! + acct.assets),
+      netWorth: round2(totalAssets - totalLiabilities),
+    };
   });
+}
+
+/**
+ * Soft-dispose an active asset: keeps its valuation history for reports and the net-worth trend.
+ * Returns the asset as it was before disposal.
+ */
+export async function disposeAsset(tx: Tx, ledgerId: string, userId: string, id: string): Promise<Asset> {
+  const active = and(eq(assetsInvestments.id, id), eq(assetsInvestments.ledgerId, ledgerId), isNull(assetsInvestments.disposedAt));
+  const now = new Date();
+  const [before] = await tx.select().from(assetsInvestments).where(active).for('update');
+  if (!before) throw notFound('Asset');
+  const [row] = await tx
+    .update(assetsInvestments)
+    .set({ disposedAt: now, currentValue: 0, lastValuedAt: now })
+    .where(active)
+    .returning();
+  await upsertValuation(tx, { ...row!, quantity: 0, costBasis: 0 }, now);
+  await recordAudit(tx, {
+    ledgerId,
+    actorUserId: userId,
+    action: 'asset.delete',
+    entityType: 'asset',
+    entityId: id,
+    summary: `Deleted asset ${before.name}`,
+    changes: { name: before.name, currentValue: before.currentValue },
+  });
+  return before;
 }

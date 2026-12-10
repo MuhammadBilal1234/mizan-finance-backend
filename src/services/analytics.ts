@@ -1,6 +1,9 @@
+import { alias } from 'drizzle-orm/pg-core';
 import { and, asc, desc, eq, gte, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { getDb } from '../db/client.js';
 import {
+  accountMovements,
+  accounts,
   assetValuations,
   assetsInvestments,
   budgets,
@@ -22,6 +25,7 @@ import type { CategoryAmount, MonthTotals } from './compare.js';
 import { computeHealthScore } from './healthScore.js';
 import { buildInsights } from './insights.js';
 import { safeText } from './excelExport.js';
+import { accountJson, accountsWithBalances, liveAccountFigures, liveCutoff } from './accounts.js';
 import { netWorthSeries } from './valuations.js';
 
 const monthExpr = sql<string>`to_char(${transactions.date} at time zone 'UTC', 'YYYY-MM')`;
@@ -87,9 +91,10 @@ export async function overview(ledgerId: string, month: string, now = new Date()
   const db = getDb();
   const window = lastMonths(month, 6);
 
-  const [series, worth, assetRows, activeLoans, budgetRows, goals, cats, prevCats, recent] = await Promise.all([
+  const [series, worth, acct, assetRows, activeLoans, budgetRows, goals, cats, prevCats, recent] = await Promise.all([
     monthlySeries(ledgerId, window),
     netWorthSeries(ledgerId, window, now),
+    liveAccountFigures(ledgerId, now),
     db.select().from(assetsInvestments).where(and(eq(assetsInvestments.ledgerId, ledgerId), isNull(assetsInvestments.disposedAt))),
     db.select().from(loans).where(and(eq(loans.ledgerId, ledgerId), eq(loans.status, 'active'))).orderBy(asc(loans.nextDueDate)),
     budgetsWithSpend(ledgerId, month),
@@ -107,9 +112,10 @@ export async function overview(ledgerId: string, month: string, now = new Date()
   ]);
 
   const portfolio = portfolioSummary(assetRows);
-  const totalLiabilities = round2(activeLoans.reduce((s, l) => s + l.remainingBalance, 0));
-  const netWorth = round2(portfolio.totalValue - totalLiabilities);
-  const liquidAssets = round2(assetRows.filter((a) => a.assetClass === 'cash').reduce((s, a) => s + a.currentValue, 0));
+  const totalAssets = round2(portfolio.totalValue + acct.assets);
+  const totalLiabilities = round2(activeLoans.reduce((s, l) => s + l.remainingBalance, 0) + acct.liabilities);
+  const netWorth = round2(totalAssets - totalLiabilities);
+  const liquidAssets = round2(assetRows.filter((a) => a.assetClass === 'cash').reduce((s, a) => s + a.currentValue, 0) + acct.assets);
   const monthlyDebtPayments = round2(activeLoans.reduce((s, l) => s + l.monthlyPayment, 0));
 
   const point = (m: string) => series.find((p) => p.month === m)!;
@@ -184,7 +190,7 @@ export async function overview(ledgerId: string, month: string, now = new Date()
   return {
     month,
     netWorth,
-    totalAssets: portfolio.totalValue,
+    totalAssets,
     totalLiabilities,
     liquidAssets,
     monthly: {
@@ -212,6 +218,7 @@ export async function overview(ledgerId: string, month: string, now = new Date()
       totalTarget: round2(goals.reduce((s, g) => s + g.targetAmount, 0)),
       totalSaved: round2(goals.reduce((s, g) => s + g.currentAmount, 0)),
     },
+    accounts: acct.summary,
     recentTransactions: recent,
   };
 }
@@ -250,7 +257,9 @@ export async function exportAll(ledgerId: string, periodKey: ExportPeriod = 'all
   const range = period
     ? { start: monthRange(period.startMonth).start, end: monthRange(period.endMonth).end, months: period.months }
     : null;
-  const [ledgerRows, cats, txs, buds, lns, pays, assets, valuations, goals] = await Promise.all([
+  const from = alias(accounts, 'from_account');
+  const to = alias(accounts, 'to_account');
+  const [ledgerRows, cats, txs, buds, lns, pays, assets, valuations, goals, accountViews, movements] = await Promise.all([
     db
       .select({
         id: ledgers.id,
@@ -312,6 +321,29 @@ export async function exportAll(ledgerId: string, periodKey: ExportPeriod = 'all
       .where(and(eq(assetValuations.ledgerId, ledgerId), range ? inArray(assetValuations.month, range.months) : undefined))
       .orderBy(desc(assetValuations.month), asc(assetsInvestments.name)),
     db.select().from(savingsGoals).where(eq(savingsGoals.ledgerId, ledgerId)),
+    accountsWithBalances(getDb(), ledgerId, liveCutoff(now)),
+    db
+      .select({
+        id: accountMovements.id,
+        kind: accountMovements.kind,
+        amount: accountMovements.amount,
+        note: accountMovements.note,
+        date: accountMovements.date,
+        fromAccountId: accountMovements.fromAccountId,
+        fromAccountName: from.name,
+        toAccountId: accountMovements.toAccountId,
+        toAccountName: to.name,
+      })
+      .from(accountMovements)
+      .leftJoin(from, eq(from.id, accountMovements.fromAccountId))
+      .leftJoin(to, eq(to.id, accountMovements.toAccountId))
+      .where(
+        and(
+          eq(accountMovements.ledgerId, ledgerId),
+          range ? and(gte(accountMovements.date, range.start), lt(accountMovements.date, range.end)) : undefined,
+        ),
+      )
+      .orderBy(desc(accountMovements.date)),
   ]);
   const ledger = ledgerRows[0];
   if (!ledger) throw notFound('Ledger');
@@ -329,6 +361,8 @@ export async function exportAll(ledgerId: string, periodKey: ExportPeriod = 'all
     assets,
     assetValuations: valuations,
     savingsGoals: goals,
+    accounts: accountViews.map(accountJson),
+    accountMovements: movements,
   };
 }
 
@@ -340,10 +374,29 @@ export function csvCell(v: unknown): string {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-export function transactionsCsv(txs: Awaited<ReturnType<typeof exportAll>>['transactions']): string {
-  const header = ['id', 'date', 'type', 'amount', 'title', 'category', 'paymentMethod', 'note', 'isRecurring', 'recurringInterval', 'addedBy'];
+export function transactionsCsv(
+  txs: Awaited<ReturnType<typeof exportAll>>['transactions'],
+  accountRows: Awaited<ReturnType<typeof exportAll>>['accounts'],
+): string {
+  const header = ['id', 'date', 'type', 'amount', 'title', 'category', 'paymentMethod', 'note', 'isRecurring', 'recurringInterval', 'addedBy', 'account'];
+  const names = new Map(accountRows.map((a) => [a.id, a.name]));
+  const defaultName = accountRows.find((a) => a.isDefault)?.name ?? '';
   const lines = txs.map((t) =>
-    [t.id, t.date, t.type, t.amount.toFixed(2), t.title, t.categoryName, t.paymentMethod, t.note, t.isRecurring, t.recurringInterval, t.createdByName]
+    [
+      t.id,
+      t.date,
+      t.type,
+      t.amount.toFixed(2),
+      t.title,
+      t.categoryName,
+      t.paymentMethod,
+      t.note,
+      t.isRecurring,
+      t.recurringInterval,
+      t.createdByName,
+      // NULL account_id means the ledger's default account.
+      t.accountId ? (names.get(t.accountId) ?? '') : defaultName,
+    ]
       .map(csvCell)
       .join(','),
   );

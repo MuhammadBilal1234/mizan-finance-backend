@@ -92,7 +92,7 @@ analyticsRouter.get('/export', requireRole('editor'), async (req, res) => {
     type = XLSX_TYPE;
     filename = `mizan-report-${period}-${stamp}.xlsx`;
   } else if (format === 'csv') {
-    body = Buffer.from(transactionsCsv(data.transactions), 'utf8');
+    body = Buffer.from(transactionsCsv(data.transactions, data.accounts), 'utf8');
     type = 'text/csv; charset=utf-8';
     filename = `mizan-transactions-${stamp}.csv`;
   } else {

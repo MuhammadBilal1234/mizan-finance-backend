@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { env, headerAuthAllowed } from '../config/env.js';
 import { getDb } from '../db/client.js';
 import { ledgerMembers, type LedgerRole } from '../db/schema.js';
-import { HttpError, notFound } from '../lib/http.js';
+import { HttpError } from '../lib/http.js';
 import { ensureUser, isDemoClerkId, type ProvisionProfile } from '../services/users.js';
 
 export interface AuthContext {
@@ -130,7 +130,7 @@ export async function requireLedger(req: Request, _res: Response, next: NextFunc
     .where(and(eq(ledgerMembers.ledgerId, ledgerId), eq(ledgerMembers.userId, req.auth.userId)))
     .limit(1);
 
-  if (!member) throw notFound('Ledger');
+  if (!member) throw new HttpError(404, 'Ledger not found', { code: 'LEDGER_NOT_FOUND' });
   req.ledger = { ledgerId, role: member.role };
   next();
 }

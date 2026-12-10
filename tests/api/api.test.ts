@@ -285,7 +285,8 @@ describe('demo seed & analytics', () => {
     const res = await u.get(`/api/v1/analytics/overview?month=${month}`);
     expect(res.status).toBe(200);
     const o = res.body;
-    expect(o.totalAssets).toBe(61270);
+    // 61270 of demo assets + 4990 from the seeded Main account (4850) and Cash (140); the card (-620) is a liability.
+    expect(o.totalAssets).toBe(66260);
     expect(o.netWorth).toBeCloseTo(o.totalAssets - o.totalLiabilities, 2);
     expect(o.healthScore.score).toBeGreaterThanOrEqual(0);
     expect(o.healthScore.score).toBeLessThanOrEqual(100);
@@ -331,7 +332,7 @@ describe('demo seed & analytics', () => {
     expect(csv.headers['content-type']).toMatch(/text\/csv/);
     expect(csv.headers['content-disposition']).toMatch(/attachment/);
     const lines = csv.text.trim().split('\n');
-    expect(lines[0]).toBe('id,date,type,amount,title,category,paymentMethod,note,isRecurring,recurringInterval,addedBy');
+    expect(lines[0]).toBe('id,date,type,amount,title,category,paymentMethod,note,isRecurring,recurringInterval,addedBy,account');
     expect(lines).toHaveLength(firstSummary.transactions! + 1);
   });
 });

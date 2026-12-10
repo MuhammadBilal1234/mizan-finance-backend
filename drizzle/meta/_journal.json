@@ -22,6 +22,20 @@
       "when": 1796900000000,
       "tag": "0002_asset_valuations",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796950000000,
+      "tag": "0003_transactions_updated_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797000000000,
+      "tag": "0004_accounts",
+      "breakpoints": true
     }
   ]
 }

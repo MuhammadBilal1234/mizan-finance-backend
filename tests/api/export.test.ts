@@ -170,10 +170,13 @@ describe('snapshot & export', () => {
       'Loan payments',
       'Savings goals',
       'Categories',
+      'Accounts',
+      'Transfers',
     ]);
 
     const txs = wb.getWorksheet('Transactions')!;
     expect(txs.getRow(1).getCell(8).value).toBe('Cashflow');
+    expect(txs.getRow(1).getCell(12).value).toBe('Account');
     expect(txs.getRow(2).outlineLevel).toBe(1);
     const formulas: string[] = [];
     txs.eachRow((row) => {
@@ -280,7 +283,7 @@ describe('edge cases', () => {
     const res = await u.get('/api/v1/analytics/export?format=xlsx').buffer(true).parse(binary);
     expect(res.status).toBe(200);
     const wb = await xlsx(res);
-    expect(wb.worksheets).toHaveLength(10);
+    expect(wb.worksheets).toHaveLength(12);
     const broken: string[] = [];
     wb.eachSheet((ws) =>
       ws.eachRow((row) =>
@@ -340,5 +343,83 @@ describe('edge cases', () => {
     const res = await u.get('/api/v1/analytics/overview?month=9999-11');
     expect(res.status).toBe(200);
     expect(res.body.netWorthTrend).toHaveLength(6);
+  });
+});
+
+describe('accounts in exports', () => {
+  const u = userClient('export-accounts', { email: 'accounts@example.com', fullName: 'Accounts' });
+  const past = '2020-01-15T12:00:00.000Z';
+  let cash = '';
+  let savings = '';
+
+  beforeAll(async () => {
+    cash = (await u.post('/api/v1/accounts', { name: '=Cash wallet', kind: 'cash', balance: 100 })).body.id;
+    savings = (await u.post('/api/v1/accounts', { name: 'Savings', kind: 'bank', balance: 0 })).body.id;
+    const old = (await u.post('/api/v1/accounts', { name: 'Old wallet', kind: 'wallet', balance: 0 })).body.id;
+    expect((await u.patch(`/api/v1/accounts/${old}`, { archived: true })).status).toBe(200);
+    await u.post('/api/v1/transactions', { type: 'expense', amount: 10, title: 'Coffee', accountId: cash });
+    await u.post('/api/v1/transactions', { type: 'expense', amount: 7, title: 'Bus' });
+    await u.post('/api/v1/transfers', { fromAccountId: cash, toAccountId: savings, amount: 30, note: 'Save' });
+    await u.post('/api/v1/transfers', { fromAccountId: cash, toAccountId: savings, amount: 5, date: past });
+  });
+
+  it('CSV gets a trailing account column; a null account means the default account', async () => {
+    const csv = (await u.get('/api/v1/analytics/export?format=csv&period=all')).text;
+    const [header, ...rows] = csv.trim().split('\n');
+    expect(header!.endsWith(',addedBy,account')).toBe(true);
+    expect(rows.find((r) => r.includes(',Coffee,'))!.endsWith(",'=Cash wallet")).toBe(true);
+    expect(rows.find((r) => r.includes(',Bus,'))!.endsWith(',Main account')).toBe(true);
+  });
+
+  it('xlsx: Account column is last, Accounts and Transfers sheets hold rows and escape text', async () => {
+    const json = (await u.get('/api/v1/analytics/export?format=json&period=all')).body;
+    const wb = await xlsx(await u.get('/api/v1/analytics/export?format=xlsx&period=all').buffer(true).parse(binary));
+    expect(wb.worksheets.map((w) => w.name).slice(-3)).toEqual(['Categories', 'Accounts', 'Transfers']);
+
+    const txs = wb.getWorksheet('Transactions')!;
+    expect(txs.getRow(1).getCell(12).value).toBe('Account');
+    const accountOf: Record<string, unknown> = {};
+    txs.eachRow((r, n) => {
+      if (n > 1) accountOf[String(r.getCell(4).value)] = r.getCell(12).value;
+    });
+    expect(accountOf.Coffee).toBe("'=Cash wallet");
+    expect(accountOf.Bus).toBe('Main account');
+
+    const accRows: unknown[][] = [];
+    wb.getWorksheet('Accounts')!.eachRow((r, n) => {
+      if (n > 1) accRows.push([1, 2, 3, 4].map((c) => r.getCell(c).value));
+    });
+    expect(accRows).toContainEqual(["'=Cash wallet", 'Cash', 55, 'Active']);
+    expect(accRows).toContainEqual(['Savings', 'Bank', 35, 'Active']);
+    expect(accRows).toContainEqual(['Old wallet', 'Wallet', 0, 'Archived']);
+    const main = json.accounts.find((a: { isDefault: boolean }) => a.isDefault);
+    expect(accRows.find((r) => r[0] === main.name)![2]).toBe(main.needsBalance ? 'Not confirmed' : main.balance);
+
+    const transfers: unknown[][] = [];
+    wb.getWorksheet('Transfers')!.eachRow((r, n) => {
+      if (n > 1) transfers.push([2, 3, 4, 5].map((c) => r.getCell(c).value));
+    });
+    expect(transfers).toHaveLength(2);
+    expect(transfers).toContainEqual(['Transfer', "'=Cash wallet", 'Savings', 30]);
+  });
+
+  it('period filters transfers (json and xlsx) while balances stay current', async () => {
+    const month = (await u.get('/api/v1/analytics/export?format=json&period=month')).body;
+    expect(month.accountMovements).toHaveLength(1);
+    expect(month.accountMovements[0]).toMatchObject({ kind: 'transfer', amount: 30, fromAccountName: '=Cash wallet', toAccountName: 'Savings' });
+    expect(month.accounts.find((a: { name: string }) => a.name === '=Cash wallet').balance).toBe(55);
+    expect((await u.get('/api/v1/analytics/export?format=json&period=all')).body.accountMovements).toHaveLength(2);
+
+    const wb = await xlsx(await u.get('/api/v1/analytics/export?format=xlsx&period=month').buffer(true).parse(binary));
+    expect(wb.getWorksheet('Transfers')!.rowCount).toBe(2);
+  });
+
+  it('JSON carries accounts (archived included) and movements without user identifiers', async () => {
+    const body = (await u.get('/api/v1/analytics/export?format=json&period=all')).body;
+    expect(body.accounts.map((a: { name: string }) => a.name).sort()).toEqual(['=Cash wallet', 'Main account', 'Old wallet', 'Savings'].sort());
+    expect(body.accounts.find((a: { name: string }) => a.name === 'Old wallet').archivedAt).not.toBeNull();
+    for (const row of [...body.accounts, ...body.accountMovements]) {
+      expect(Object.keys(row).some((k) => /user|clerk/i.test(k))).toBe(false);
+    }
   });
 });

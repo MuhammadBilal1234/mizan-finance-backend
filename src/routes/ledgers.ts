@@ -9,6 +9,7 @@ import { round2 } from '../lib/money.js';
 import { lid, lrole, requireLedger, requireRole, uid } from '../middleware/auth.js';
 import { diffFields, recordAudit } from '../services/audit.js';
 import { seedDemo } from '../services/demo.js';
+import { accountsRouter } from './accounts.js';
 import { analyticsRouter } from './analytics.js';
 import { assetsRouter } from './assets.js';
 import { budgetsRouter } from './budgets.js';
@@ -17,6 +18,7 @@ import { goalsRouter } from './goals.js';
 import { loansRouter } from './loans.js';
 import { loadUserMemberships } from './me.js';
 import { transactionsRouter } from './transactions.js';
+import { transfersRouter } from './transfers.js';
 
 const UpdateLedgerSchema = z
   .object({
@@ -463,6 +465,8 @@ scoped.get('/activity', async (req, res) => {
 
 // ---------- Scoped Finance Resources ----------
 scoped.use('/categories', categoriesRouter);
+scoped.use('/accounts', accountsRouter);
+scoped.use('/transfers', transfersRouter);
 scoped.use('/transactions', transactionsRouter);
 scoped.use('/budgets', budgetsRouter);
 scoped.use('/loans', loansRouter);
