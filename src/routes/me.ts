@@ -17,6 +17,7 @@ import { notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
 import { uid } from '../middleware/auth.js';
 import { diffFields, recordAudit } from '../services/audit.js';
+import { CheckInDaysSchema, listCheckInDays, recordCheckInDays } from '../services/checkIns.js';
 
 const UpdateSchema = z
   .object({
@@ -110,6 +111,18 @@ async function profile(userId: string, personalLedgerId: string) {
 }
 
 export const meRouter = Router();
+
+// Habit check-ins are personal (the user's own ledger), never the active one.
+meRouter.get('/check-ins', async (req, res) => {
+  res.json({ days: await listCheckInDays(uid(req), req.auth!.personalLedgerId) });
+});
+
+meRouter.put('/check-ins', async (req, res) => {
+  const body = parse(CheckInDaysSchema, req.body);
+  res.json({
+    days: await recordCheckInDays(uid(req), req.auth!.personalLedgerId, body.days),
+  });
+});
 
 meRouter.get('/', async (req, res) => {
   res.json(await profile(uid(req), req.auth!.personalLedgerId));
