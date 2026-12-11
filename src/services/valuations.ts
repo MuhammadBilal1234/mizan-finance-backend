@@ -60,8 +60,9 @@ export function loanBalanceAt(
   const repaidAfter = payments
     .filter((p) => p.loanId === loan.id && p.paymentDate >= end)
     .reduce((s, p) => s + p.principalPaid, 0);
-  // Clamp to principal (rounding drift), but never below today's balance.
-  return Math.max(current, Math.min(loan.principalAmount, round2(current + repaidAfter)));
+  // Clamp to principal (rounding drift), unless a statement correction put the balance above it.
+  const cap = current > loan.principalAmount ? Infinity : loan.principalAmount;
+  return Math.min(cap, round2(current + repaidAfter));
 }
 
 export interface NetWorthPoint {

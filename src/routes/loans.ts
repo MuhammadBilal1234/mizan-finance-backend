@@ -1,19 +1,19 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, lt, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/client.js';
 import { LOAN_TYPES, loanPayments, loans, transactions, type Loan } from '../db/schema.js';
-import { addMonths } from '../lib/dates.js';
+import { addMonths, currentMonth, monthKey, monthRange } from '../lib/dates.js';
 import { HttpError, notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
 import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
 import { paymentMethodForKind, resolveAccount } from '../services/accounts.js';
 import { diffFields, extractIdempotencyKey, recordAudit, runIdempotent, type Tx } from '../services/audit.js';
-import { amortizedPayment, simulateExtraPayment, simulatePayoff, splitPayment } from '../services/loanMath.js';
+import { amortizedPayment, interestDue, simulateExtraPayment, simulatePayoff, splitPayment } from '../services/loanMath.js';
 import { assertCategory, IdParam } from './categories.js';
 
 const Money = z.coerce.number().nonnegative().max(999_999_999_999).transform(round2);
-const PositiveMoney = z.coerce.number().positive().max(999_999_999_999).transform(round2);
+const PositiveMoney = z.coerce.number().positive().max(999_999_999_999).transform(round2).pipe(z.number().positive());
 
 const CreateSchema = z
   .object({
@@ -23,7 +23,7 @@ const CreateSchema = z
     principalAmount: PositiveMoney,
     remainingBalance: Money.optional(),
     interestRate: z.coerce.number().min(0).max(100),
-    monthlyPayment: PositiveMoney.optional(),
+    monthlyPayment: Money.optional(),
     termMonths: z.coerce.number().int().min(1).max(600),
     startDate: z.coerce.date().default(() => new Date()),
     nextDueDate: z.coerce.date().nullish(),
@@ -41,7 +41,7 @@ const UpdateSchema = z
     principalAmount: PositiveMoney,
     remainingBalance: Money,
     interestRate: z.coerce.number().min(0).max(100),
-    monthlyPayment: PositiveMoney,
+    monthlyPayment: Money,
     termMonths: z.coerce.number().int().min(1).max(600),
     startDate: z.coerce.date(),
     nextDueDate: z.coerce.date().nullable(),
@@ -70,18 +70,53 @@ export function firstDueAfter(start: Date, now = new Date()): Date {
   return d;
 }
 
+interface PaidTotals {
+  amount: number;
+  interestPaid: number;
+  principalPaid: number;
+  count: number;
+}
+
+interface LoanTotals extends PaidTotals {
+  /** Payments dated in one UTC calendar month. */
+  inMonth: PaidTotals;
+  extraInMonth: number;
+}
+
+/** How an extra payment is recognised in history: there is no column for it. */
+const EXTRA_NOTE = 'Extra payment';
+
+const NO_PAYMENTS: LoanTotals = {
+  amount: 0,
+  interestPaid: 0,
+  principalPaid: 0,
+  count: 0,
+  inMonth: { amount: 0, interestPaid: 0, principalPaid: 0, count: 0 },
+  extraInMonth: 0,
+};
+
 function decorate(
   loan: Loan & { payments?: (typeof loanPayments.$inferSelect)[] },
-  totals?: { interestPaid: number; principalPaid: number; count: number },
+  month: string,
+  totals: LoanTotals = NO_PAYMENTS,
 ) {
-  const paidPrincipal = round2(loan.principalAmount - loan.remainingBalance);
+  // A statement correction can put the balance above the original principal.
+  const paidPrincipal = round2(Math.max(0, loan.principalAmount - loan.remainingBalance));
+  const assessed = totals.inMonth.count > 0;
   const projection = simulatePayoff(loan.remainingBalance, loan.interestRate, loan.monthlyPayment);
   return {
     ...loan,
     payoffPercent: loan.principalAmount > 0 ? round2((paidPrincipal / loan.principalAmount) * 100) : 0,
     paidPrincipal,
-    totalInterestPaid: totals?.interestPaid ?? 0,
-    paymentsCount: totals?.count ?? 0,
+    totalInterestPaid: totals.interestPaid,
+    paymentsCount: totals.count,
+    accounting: {
+      month,
+      assessed,
+      unpaidInterest: assessed ? interestDue(loan.remainingBalance, loan.interestRate, totals.inMonth) : 0,
+      paidThisMonth: totals.inMonth.amount,
+      extraThisMonth: totals.extraInMonth,
+    },
     projectedMonthsRemaining: projection.months,
     projectedInterestRemaining: projection.totalInterest,
     recentPayments: loan.payments ?? [],
@@ -89,20 +124,28 @@ function decorate(
   };
 }
 
-async function paymentTotals(ledgerId: string, tx: Tx = getDb()) {
+async function paymentTotals(ledgerId: string, month: string, tx: Tx = getDb(), loanId?: string) {
+  const { start, end } = monthRange(month);
+  const inMonth = and(gte(loanPayments.paymentDate, start), lt(loanPayments.paymentDate, end));
+  const total = (column: typeof loanPayments.amount, filter = sql`true`) =>
+    sql<number>`coalesce(sum(${column}) filter (where ${filter}), 0)`.mapWith(Number);
+  const totals = (filter = sql`true`) => ({
+    amount: total(loanPayments.amount, filter),
+    interestPaid: total(loanPayments.interestPaid, filter),
+    principalPaid: total(loanPayments.principalPaid, filter),
+    count: sql<number>`count(*) filter (where ${filter})`.mapWith(Number),
+  });
   const rows = await tx
     .select({
       loanId: loanPayments.loanId,
-      interestPaid: sql<number>`coalesce(sum(${loanPayments.interestPaid}), 0)`.mapWith(Number),
-      principalPaid: sql<number>`coalesce(sum(${loanPayments.principalPaid}), 0)`.mapWith(Number),
-      count: sql<number>`count(*)`.mapWith(Number),
+      all: totals(),
+      inMonth: totals(inMonth),
+      extraInMonth: total(loanPayments.amount, and(inMonth, eq(loanPayments.note, EXTRA_NOTE))),
     })
     .from(loanPayments)
-    .where(eq(loanPayments.ledgerId, ledgerId))
+    .where(and(eq(loanPayments.ledgerId, ledgerId), loanId ? eq(loanPayments.loanId, loanId) : undefined))
     .groupBy(loanPayments.loanId);
-  return new Map(
-    rows.map((r) => [r.loanId, { ...r, interestPaid: round2(r.interestPaid), principalPaid: round2(r.principalPaid) }]),
-  );
+  return new Map<string, LoanTotals>(rows.map((r) => [r.loanId, { ...r.all, inMonth: r.inMonth, extraInMonth: r.extraInMonth }]));
 }
 
 async function loadLoan(ledgerId: string, id: string, tx: Tx = getDb()) {
@@ -111,7 +154,8 @@ async function loadLoan(ledgerId: string, id: string, tx: Tx = getDb()) {
     with: { payments: { orderBy: [desc(loanPayments.paymentDate), desc(loanPayments.createdAt)], limit: 5 } },
   });
   if (!loan) throw notFound('Loan');
-  return decorate(loan, (await paymentTotals(ledgerId, tx)).get(id));
+  const month = currentMonth();
+  return decorate(loan, month, (await paymentTotals(ledgerId, month, tx, id)).get(id));
 }
 
 export const loansRouter = Router();
@@ -120,15 +164,16 @@ loansRouter.use(enforceLedgerWriteRole);
 loansRouter.get('/', async (req, res) => {
   const ledgerId = lid(req);
   const { status } = parse(z.object({ status: z.enum(['active', 'paid_off']).optional() }), req.query);
+  const month = currentMonth();
   const [rows, totals] = await Promise.all([
     getDb().query.loans.findMany({
       where: and(eq(loans.ledgerId, ledgerId), status ? eq(loans.status, status) : undefined),
       orderBy: [asc(loans.status), desc(loans.remainingBalance)],
       with: { payments: { orderBy: [desc(loanPayments.paymentDate), desc(loanPayments.createdAt)], limit: 5 } },
     }),
-    paymentTotals(ledgerId),
+    paymentTotals(ledgerId, month),
   ]);
-  const items = rows.map((l) => decorate(l, totals.get(l.id)));
+  const items = rows.map((l) => decorate(l, month, totals.get(l.id)));
   const active = items.filter((l) => l.status === 'active');
   res.json({
     items,
@@ -190,8 +235,13 @@ loansRouter.patch('/:id', async (req, res) => {
     if (!before) throw notFound('Loan');
 
     const patch: Partial<typeof loans.$inferInsert> = { ...body };
-    if (body.remainingBalance !== undefined && body.status === undefined) {
-      patch.status = body.remainingBalance <= 0 ? 'paid_off' : 'active';
+    if (body.remainingBalance !== undefined) {
+      if (body.remainingBalance <= 0) {
+        patch.status = 'paid_off';
+        patch.nextDueDate = null;
+      } else if (body.status === undefined) {
+        patch.status = 'active';
+      }
     }
     const [after] = await tx
       .update(loans)
@@ -208,6 +258,8 @@ loansRouter.patch('/:id', async (req, res) => {
       'interestRate',
       'monthlyPayment',
       'termMonths',
+      'startDate',
+      'nextDueDate',
       'status',
     ]);
     if (changes) {
@@ -271,7 +323,13 @@ loansRouter.post('/:id/payments', async (req, res) => {
         throw new HttpError(409, 'Loan is already paid off');
       }
 
-      const split = splitPayment(loan.remainingBalance, loan.interestRate, body.amount);
+      const { inMonth } = (await paymentTotals(ledgerId, monthKey(body.paymentDate), tx, id)).get(id) ?? NO_PAYMENTS;
+      const split = splitPayment(
+        loan.remainingBalance,
+        loan.interestRate,
+        body.amount,
+        interestDue(loan.remainingBalance, loan.interestRate, inMonth),
+      );
       const [payment] = await tx
         .insert(loanPayments)
         .values({
@@ -282,7 +340,7 @@ loansRouter.post('/:id/payments', async (req, res) => {
           principalPaid: split.principalPaid,
           interestPaid: split.interestPaid,
           paymentDate: body.paymentDate,
-          note: body.note ?? null,
+          note: body.note || (body.isExtra ? EXTRA_NOTE : null),
         })
         .returning();
 

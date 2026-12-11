@@ -46,6 +46,11 @@ describe('loanBalanceAt', () => {
 
   const now = new Date('2026-12-09T00:00:00Z');
 
+  it('follows a balance corrected above the principal', () => {
+    const corrected = { ...loan, remainingBalance: 1200 };
+    expect(loanBalanceAt(corrected, payments, '2026-02', now)).toBe(1400);
+  });
+
   it('is 0 before the loan starts', () => {
     expect(loanBalanceAt(loan, payments, '2025-12', now)).toBe(0);
   });

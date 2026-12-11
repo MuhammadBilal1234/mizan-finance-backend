@@ -1,8 +1,24 @@
 import { round2 } from '../lib/money.js';
 
-/** Interest accrued for one month: balance * (APR / 100 / 12). */
+/** One month of interest, balance * (APR / 100 / 12), rounded half up in exact cents (the app does the same). */
 export function monthlyInterest(balance: number, aprPercent: number): number {
-  return round2(balance * (aprPercent / 100 / 12));
+  const cents = BigInt(Math.round(balance * 100));
+  const aprMillis = BigInt(Math.round(aprPercent * 1000));
+  return Number((cents * aprMillis + 600_000n) / 1_200_000n) / 100;
+}
+
+/**
+ * Interest still owed for a calendar month, less what this month's payments
+ * already covered. Interest is paid first, so any principal paid this month
+ * means it is settled, whatever the balance or rate was edited to since.
+ */
+export function interestDue(
+  balance: number,
+  aprPercent: number,
+  paidThisMonth: { principalPaid: number; interestPaid: number },
+): number {
+  if (paidThisMonth.principalPaid > 0) return 0;
+  return Math.max(0, round2(monthlyInterest(balance, aprPercent) - paidThisMonth.interestPaid));
 }
 
 /** Round up to the next cent (lenders round EMIs up so the loan clears within term). */
@@ -29,10 +45,14 @@ export interface PaymentSplit {
  * Split a payment into interest-first then principal. Overpayments are capped
  * so the balance never goes negative.
  */
-export function splitPayment(balance: number, aprPercent: number, amount: number): PaymentSplit {
+export function splitPayment(
+  balance: number,
+  aprPercent: number,
+  amount: number,
+  interest = monthlyInterest(balance, aprPercent),
+): PaymentSplit {
   if (amount <= 0) throw new Error('amount must be positive');
-  const interestDue = monthlyInterest(balance, aprPercent);
-  const interestPaid = round2(Math.min(amount, interestDue));
+  const interestPaid = round2(Math.min(amount, interest));
   const principalPaid = round2(Math.min(balance, amount - interestPaid));
   const newBalance = round2(Math.max(0, balance - principalPaid));
   return {
