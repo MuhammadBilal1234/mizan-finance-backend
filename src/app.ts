@@ -13,6 +13,7 @@ import { analyticsRouter } from './routes/analytics.js';
 import { assetsRouter } from './routes/assets.js';
 import { budgetsRouter } from './routes/budgets.js';
 import { categoriesRouter } from './routes/categories.js';
+import { expenseScansRouter } from './routes/expenseScans.js';
 import { goalsRouter } from './routes/goals.js';
 import { importsRouter } from './routes/imports.js';
 import { invitesRouter } from './routes/invites.js';
@@ -67,6 +68,7 @@ export function createApp() {
   api.use('/me', meRouter);
   api.use('/ledgers', ledgersRouter);
   api.use('/invites', invitesRouter);
+  api.use('/expense-scans', expenseScansRouter);
 
   // Legacy unscoped endpoints stay permanently pinned to the caller's personal ledger.
   const personal = Router();

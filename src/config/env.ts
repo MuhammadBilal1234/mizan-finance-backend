@@ -17,6 +17,8 @@ const EnvSchema = z.object({
     .default('false')
     .transform((v) => v === 'true'),
   CORS_ORIGINS: z.string().optional(),
+  CLOUDFLARE_ACCOUNT_ID: z.string().optional(),
+  CLOUDFLARE_AI_TOKEN: z.string().optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

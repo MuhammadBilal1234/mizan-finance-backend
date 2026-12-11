@@ -25,6 +25,10 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     res.status(400).json({ error: { message: 'Malformed JSON body' } });
     return;
   }
+  if (err && typeof err === 'object' && 'type' in err && (err as { type: string }).type === 'entity.too.large') {
+    res.status(413).json({ error: { message: 'Request body too large' } });
+    return;
+  }
   const pgCode =
     err && typeof err === 'object' && 'code' in err
       ? (err as { code?: string }).code
