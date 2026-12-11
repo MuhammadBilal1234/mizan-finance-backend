@@ -17,7 +17,6 @@ import { notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
 import { uid } from '../middleware/auth.js';
 import { diffFields, recordAudit } from '../services/audit.js';
-import { seedDemo } from '../services/demo.js';
 
 const UpdateSchema = z
   .object({
@@ -153,9 +152,4 @@ meRouter.patch('/', async (req, res) => {
     }
   });
   res.json(await profile(userId, personalLedgerId));
-});
-
-meRouter.post('/seed-demo', async (req, res) => {
-  const summary = await seedDemo(req.auth!.personalLedgerId, uid(req));
-  res.status(201).json({ seeded: true, summary });
 });

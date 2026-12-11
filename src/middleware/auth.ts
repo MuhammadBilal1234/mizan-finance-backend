@@ -2,7 +2,7 @@ import { createClerkClient, verifyToken } from '@clerk/backend';
 import { and, eq } from 'drizzle-orm';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
-import { env, headerAuthAllowed } from '../config/env.js';
+import { devAuthEnabled, env } from '../config/env.js';
 import { getDb } from '../db/client.js';
 import { ledgerMembers, type LedgerRole } from '../db/schema.js';
 import { HttpError } from '../lib/http.js';
@@ -93,7 +93,7 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
   }
 
   const devId = req.header('x-dev-user-id');
-  if (devId && headerAuthAllowed(devId)) {
+  if (devId && devAuthEnabled()) {
     if (!DEV_ID_PATTERN.test(devId)) throw new HttpError(400, 'Invalid x-dev-user-id');
     const clerkId = `dev_${devId}`;
     const { userId, personalLedgerId } = await ensureUser(clerkId, async () => ({

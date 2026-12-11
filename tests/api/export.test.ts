@@ -5,6 +5,7 @@ import { getDb } from '../../src/db/client.js';
 import { assetValuations, auditEvents } from '../../src/db/schema.js';
 import { EXPORT_LIMITS } from '../../src/services/analytics.js';
 import { currentMonth, shiftMonth } from '../../src/lib/dates.js';
+import { seedDemo } from '../fixtures/demo.js';
 import { setupDb, teardownDb, userClient } from '../helpers.js';
 
 beforeAll(setupDb);
@@ -107,8 +108,9 @@ describe('snapshot & export', () => {
   let ledgerId = '';
 
   beforeAll(async () => {
-    await owner.post('/api/v1/me/seed-demo');
-    ledgerId = (await owner.get('/api/v1/me')).body.personalLedgerId;
+    const profile = (await owner.get('/api/v1/me')).body;
+    ledgerId = profile.personalLedgerId;
+    await seedDemo(ledgerId, profile.id);
     await owner.post('/api/v1/transactions', { type: 'expense', amount: 12.5, title: '=HYPERLINK("http://evil")', note: '+cmd' });
   });
 

@@ -14,6 +14,7 @@ import { assetsRouter } from './routes/assets.js';
 import { budgetsRouter } from './routes/budgets.js';
 import { categoriesRouter } from './routes/categories.js';
 import { goalsRouter } from './routes/goals.js';
+import { importsRouter } from './routes/imports.js';
 import { invitesRouter } from './routes/invites.js';
 import { ledgersRouter } from './routes/ledgers.js';
 import { loansRouter } from './routes/loans.js';
@@ -74,6 +75,7 @@ export function createApp() {
   personal.use('/accounts', accountsRouter);
   personal.use('/transfers', transfersRouter);
   personal.use('/transactions', transactionsRouter);
+  personal.use('/imports', importsRouter);
   personal.use('/budgets', budgetsRouter);
   personal.use('/loans', loansRouter);
   personal.use('/assets', assetsRouter);

@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getDb } from '../../src/db/client.js';
 import { accountMovements, accounts, transactions, users } from '../../src/db/schema.js';
 import { currentMonth, lastMonths, monthRange, shiftMonth } from '../../src/lib/dates.js';
+import { seedDemo } from '../fixtures/demo.js';
 import { setupDb, teardownDb, userClient } from '../helpers.js';
 
 beforeAll(setupDb);
@@ -451,12 +452,11 @@ describe('net worth', () => {
 describe('demo seed and cascades', () => {
   it('re-seeds the demo twice with three confirmed accounts and balanced transfers', async () => {
     const demo = userClient('acc-demo', { email: 'acc-demo@test.dev' });
-    const ledgerId = await ledgerOf(demo);
+    const { id, personalLedgerId: ledgerId } = (await demo.get('/api/v1/me')).body;
     for (let i = 0; i < 2; i++) {
-      const res = await demo.post(`/api/v1/ledgers/${ledgerId}/seed-demo`);
-      expect(res.status).toBe(201);
-      expect(res.body.summary).toMatchObject({ accounts: 3 });
-      expect(res.body.summary.transfers).toBeGreaterThan(0);
+      const summary = await seedDemo(ledgerId, id);
+      expect(summary).toMatchObject({ accounts: 3 });
+      expect(summary.transfers).toBeGreaterThan(0);
     }
     const body = await list(demo);
     expect(body.items.map((x: Json) => x.name)).toEqual(['Main account', 'Cash', 'Credit card']);

@@ -16,10 +16,6 @@ const EnvSchema = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((v) => v === 'true'),
-  ALLOW_DEMO_MODE: z
-    .enum(['true', 'false'])
-    .default('false')
-    .transform((v) => v === 'true'),
   CORS_ORIGINS: z.string().optional(),
 });
 
@@ -31,9 +27,5 @@ export const env: Env = EnvSchema.parse(process.env);
 export const devAuthEnabled = (): boolean =>
   env.NODE_ENV !== 'production' && (env.ALLOW_DEV_AUTH || process.env.ALLOW_DEV_AUTH === 'true');
 
-/** Shared sandbox account used by the mobile app's "Explore Live Demo" button. */
+/** Former sandbox identity, still restricted in dev and test. */
 export const DEMO_USER_ID = 'demo-mizan-user';
-
-/** Header auth for a given id: any id in dev, or only the demo user when ALLOW_DEMO_MODE=true. */
-export const headerAuthAllowed = (devId: string): boolean =>
-  devAuthEnabled() || (env.ALLOW_DEMO_MODE && devId === DEMO_USER_ID);

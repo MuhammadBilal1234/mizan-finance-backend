@@ -228,6 +228,30 @@ export const accountMovements = pgTable(
   ],
 );
 
+export const importBatches = pgTable(
+  'import_batches',
+  {
+    id: uuid('id').primaryKey(),
+    ledgerId: uuid('ledger_id').notNull().references(() => ledgers.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    fileName: text('file_name').notNull(),
+    fileDigest: text('file_digest').notNull(),
+    affectsBalance: boolean('affects_balance').notNull().default(false),
+    status: text('status', { enum: ['importing', 'completed', 'undone'] }).notNull().default('importing'),
+    rowCount: integer('row_count').notNull(),
+    skipped: integer('skipped').notNull(),
+    failed: integer('failed').notNull(),
+    createdAt: ts('created_at').notNull().defaultNow(),
+    completedAt: ts('completed_at'),
+    undoneAt: ts('undone_at'),
+  },
+  (t) => [
+    check('import_batches_status_check', sql`${t.status} in ('importing', 'completed', 'undone')`),
+    uniqueIndex('import_batches_ledger_id_uq').on(t.ledgerId, t.id),
+    index('import_batches_ledger_created_idx').on(t.ledgerId, t.createdAt),
+  ],
+);
+
 export const transactions = pgTable(
   'transactions',
   {
@@ -248,6 +272,8 @@ export const transactions = pgTable(
     loanPaymentId: uuid('loan_payment_id'),
     /** NULL means the ledger's default account. */
     accountId: uuid('account_id'),
+    importBatchId: uuid('import_batch_id'),
+    affectsBalance: boolean('affects_balance').notNull().default(true),
     createdAt: ts('created_at').notNull().defaultNow(),
     updatedAt: ts('updated_at').notNull().defaultNow(),
   },
@@ -260,6 +286,12 @@ export const transactions = pgTable(
       foreignColumns: [accounts.ledgerId, accounts.id],
     }).onDelete('no action'),
     index('transactions_ledger_account_idx').on(t.ledgerId, t.accountId),
+    foreignKey({
+      name: 'transactions_ledger_import_batch_fk',
+      columns: [t.ledgerId, t.importBatchId],
+      foreignColumns: [importBatches.ledgerId, importBatches.id],
+    }).onDelete('cascade'),
+    index('transactions_ledger_import_batch_idx').on(t.ledgerId, t.importBatchId),
   ],
 );
 

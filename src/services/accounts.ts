@@ -116,6 +116,7 @@ async function loadFlows(
       .where(
         and(
           eq(transactions.ledgerId, ledgerId),
+          eq(transactions.affectsBalance, true),
           lt(transactions.date, cutoff),
           only
             ? only.isDefault

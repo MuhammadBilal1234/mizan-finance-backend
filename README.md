@@ -29,7 +29,7 @@ npm run dev                 # http://localhost:4000
 
 ## Endpoints
 
-`GET /health` · `GET|PATCH /api/v1/me` · `POST /api/v1/me/seed-demo`
+`GET /health` · `GET|PATCH /api/v1/me`
 `/api/v1/categories` · `/api/v1/transactions` (`month,type,categoryId,search,limit,offset`)
 `/api/v1/budgets` (GET with `spentAmount`/`percentUsed`, PUT upsert, DELETE)
 `/api/v1/loans` + `POST /:id/payments` + `GET /:id/simulate?extraMonthly=`

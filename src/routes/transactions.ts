@@ -29,6 +29,11 @@ const CreateSchema = z.object({
   updatedAt: z.coerce.date().optional(),
 });
 
+export const ImportRowSchema = CreateSchema.pick({
+  id: true, type: true, amount: true, title: true, note: true, categoryId: true,
+  accountId: true, paymentMethod: true, date: true,
+}).extend({ id: z.string().uuid(), date: z.coerce.date(), paymentMethod: PaymentMethod.nullish() });
+
 const UpdateSchema = z
   .object({
     type: z.enum(['expense', 'income']),
@@ -53,6 +58,7 @@ const ListQuery = z.object({
   month: MonthSchema.optional(),
   type: z.enum(['expense', 'income']).optional(),
   categoryId: z.string().uuid().optional(),
+  importId: z.string().uuid().optional(),
   search: z.string().trim().min(1).max(100).optional(),
   limit: z.coerce.number().int().min(1).max(500).default(50),
   offset: z.coerce.number().int().min(0).default(0),
@@ -71,6 +77,8 @@ export const txColumns = {
   recurringInterval: transactions.recurringInterval,
   loanPaymentId: transactions.loanPaymentId,
   accountId: transactions.accountId,
+  importBatchId: transactions.importBatchId,
+  affectsBalance: transactions.affectsBalance,
   categoryId: transactions.categoryId,
   categoryName: categories.name,
   categoryIcon: categories.icon,
@@ -94,9 +102,10 @@ transactionsRouter.get('/', async (req, res) => {
   }
   if (q.type) conds.push(eq(transactions.type, q.type));
   if (q.categoryId) conds.push(eq(transactions.categoryId, q.categoryId));
+  if (q.importId) conds.push(eq(transactions.importBatchId, q.importId));
   if (q.search) {
     const pattern = `%${q.search.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
-    conds.push(or(ilike(transactions.title, pattern), ilike(transactions.note, pattern)));
+    conds.push(or(ilike(transactions.title, pattern), ilike(transactions.note, pattern), sql`exists (select 1 from categories c where c.id = ${transactions.categoryId} and c.name ilike ${pattern})`));
   }
   const where = and(...conds);
   const db = getDb();
@@ -107,12 +116,18 @@ transactionsRouter.get('/', async (req, res) => {
       .leftJoin(categories, eq(categories.id, transactions.categoryId))
       .leftJoin(users, eq(users.id, transactions.userId))
       .where(where)
-      .orderBy(desc(transactions.date), desc(transactions.createdAt))
+      .orderBy(desc(transactions.date), desc(transactions.createdAt), desc(transactions.id))
       .limit(q.limit)
       .offset(q.offset),
     db.select({ total: count() }).from(transactions).where(where),
   ]);
   res.json({ items, total: totalRow?.total ?? 0, limit: q.limit, offset: q.offset });
+});
+
+transactionsRouter.get('/months', async (req, res) => {
+  const [row] = await getDb().select({ oldest: sql<string | null>`to_char(min(${transactions.date}) at time zone 'UTC', 'YYYY-MM')` })
+    .from(transactions).where(eq(transactions.ledgerId, lid(req)));
+  res.json({ oldest: row?.oldest ?? null });
 });
 
 async function fetchOne(ledgerId: string, id: string, tx: Tx = getDb()) {

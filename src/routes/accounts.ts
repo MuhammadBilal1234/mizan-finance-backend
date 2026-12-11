@@ -368,7 +368,7 @@ accountsRouter.get('/:id/activity', async (req, res) => {
       item: {
         id: t.id,
         kind: t.type,
-        delta: t.type === 'income' ? t.amount : -t.amount,
+        delta: !t.affectsBalance ? 0 : t.type === 'income' ? t.amount : -t.amount,
         date: t.date,
         title: t.title,
         transaction: t,

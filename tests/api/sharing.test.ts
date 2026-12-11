@@ -140,10 +140,6 @@ describe('shared ledgers, security, audit logs & idempotency', () => {
 
     // Partner cannot access Owner's transaction via Partner's personal ledger.
     expect((await partner.get(`/api/v1/ledgers/${partnerLedgerId}/transactions/${txRes.body.id}`)).status).toBe(404);
-
-    // Seed-demo is blocked on shared ledgers!
-    expect((await owner.post(`/api/v1/ledgers/${ownerLedgerId}/seed-demo`)).status).toBe(403);
-    expect((await owner.post('/api/v1/me/seed-demo')).status).toBe(403);
   });
 
   it('enforces viewer read-only restrictions and owner-only settings', async () => {

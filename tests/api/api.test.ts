@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { currentMonth, shiftMonth } from '../../src/lib/dates.js';
+import { seedDemo } from '../fixtures/demo.js';
 import { app, setupDb, supertest, teardownDb, userClient } from '../helpers.js';
 
 beforeAll(setupDb);
@@ -113,6 +114,7 @@ describe('transactions', () => {
     expect(income.body.items[0].recurringInterval).toBe('monthly');
     const search = await u.get('/api/v1/transactions?search=sushi');
     expect(search.body.items).toHaveLength(1);
+    expect((await u.get('/api/v1/transactions?search=dining')).body.items.map((t: { title: string }) => t.title)).toEqual(['Sushi dinner']);
     const byCat = await u.get(`/api/v1/transactions?categoryId=${food}`);
     expect(byCat.body.total).toBe(1);
     const page = await u.get('/api/v1/transactions?limit=1&offset=1');
@@ -264,17 +266,17 @@ describe('assets & goals', () => {
 
 describe('demo seed & analytics', () => {
   const u = userClient('demo');
-  let firstSummary: Record<string, number>;
+  let firstSummary: Awaited<ReturnType<typeof seedDemo>>;
 
   it('seeds demo data idempotently', async () => {
     await u.post('/api/v1/categories', { name: 'Temp', type: 'expense' });
-    const a = await u.post('/api/v1/me/seed-demo');
-    expect(a.status).toBe(201);
-    firstSummary = a.body.summary;
+    const { id, personalLedgerId } = (await u.get('/api/v1/me')).body;
+    expect((await u.post('/api/v1/me/seed-demo')).status).toBe(404);
+    expect((await u.post(`/api/v1/ledgers/${personalLedgerId}/seed-demo`)).status).toBe(404);
+    firstSummary = await seedDemo(personalLedgerId, id);
     expect(firstSummary).toMatchObject({ categories: 12, loans: 2, assets: 5, budgets: 3, goals: 3 });
     expect(firstSummary.transactions).toBeGreaterThan(100);
-    const b = await u.post('/api/v1/me/seed-demo');
-    expect(b.body.summary).toEqual(firstSummary);
+    expect(await seedDemo(personalLedgerId, id)).toEqual(firstSummary);
     const me = await u.get('/api/v1/me');
     expect(me.body.counts).toMatchObject({ categories: 12, loans: 2, assets: 5, budgets: 3, goals: 3, transactions: firstSummary.transactions });
     const loans = await u.get('/api/v1/loans');
@@ -323,7 +325,7 @@ describe('demo seed & analytics', () => {
   it('GET /analytics/export (json & csv)', async () => {
     const json = await u.get('/api/v1/analytics/export?format=json');
     expect(json.status).toBe(200);
-    expect(json.body.transactions).toHaveLength(firstSummary.transactions!);
+    expect(json.body.transactions).toHaveLength(firstSummary.transactions);
     expect(json.body.profile).toBeUndefined();
     expect(json.body.ledger).toBeDefined();
     expect(json.body.ledger.clerkId).toBeUndefined();
@@ -333,6 +335,6 @@ describe('demo seed & analytics', () => {
     expect(csv.headers['content-disposition']).toMatch(/attachment/);
     const lines = csv.text.trim().split('\n');
     expect(lines[0]).toBe('id,date,type,amount,title,category,paymentMethod,note,isRecurring,recurringInterval,addedBy,account');
-    expect(lines).toHaveLength(firstSummary.transactions! + 1);
+    expect(lines).toHaveLength(firstSummary.transactions + 1);
   });
 });

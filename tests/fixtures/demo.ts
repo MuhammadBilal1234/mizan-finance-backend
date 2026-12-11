@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { count, eq } from 'drizzle-orm';
-import { getDb } from '../db/client.js';
-import { DEFAULT_CATEGORIES } from '../db/defaults.js';
+import { getDb } from '../../src/db/client.js';
+import { DEFAULT_CATEGORIES } from '../../src/db/defaults.js';
 import {
   accountMovements,
   accounts,
@@ -14,12 +14,12 @@ import {
   loans,
   savingsGoals,
   transactions,
-} from '../db/schema.js';
-import { addMonths, currentMonth, lastMonths, monthRange } from '../lib/dates.js';
-import { HttpError } from '../lib/http.js';
-import { round2 } from '../lib/money.js';
-import { recordAudit } from './audit.js';
-import { amortizedPayment, splitPayment } from './loanMath.js';
+} from '../../src/db/schema.js';
+import { addMonths, currentMonth, lastMonths, monthRange } from '../../src/lib/dates.js';
+import { HttpError } from '../../src/lib/http.js';
+import { round2 } from '../../src/lib/money.js';
+import { recordAudit } from '../../src/services/audit.js';
+import { amortizedPayment, splitPayment } from '../../src/services/loanMath.js';
 
 /** Deterministic PRNG so a ledger's demo data is stable across resets. */
 function mulberry32(seed: number) {
