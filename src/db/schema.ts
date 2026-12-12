@@ -18,6 +18,8 @@ import {
 
 /** numeric(14,2) parsed as JS number (amounts never exceed 2^53 cents). */
 const money = (name: string) => numeric(name, { precision: 14, scale: 2, mode: 'number' });
+/** numeric(15,2) for derived totals that add several amounts together. */
+const money15 = (name: string) => numeric(name, { precision: 15, scale: 2, mode: 'number' });
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
 
 export const LEDGER_ROLES = ['owner', 'editor', 'viewer'] as const;
@@ -331,6 +333,26 @@ export const monthPlans = pgTable(
   (t) => [primaryKey({ columns: [t.ledgerId, t.month] })],
 );
 
+/** One net-worth point per ledger per month. Past months are frozen ('estimated'); the running month is re-recorded. */
+export const netWorthSnapshots = pgTable(
+  'net_worth_snapshots',
+  {
+    ledgerId: uuid('ledger_id')
+      .notNull()
+      .references(() => ledgers.id, { onDelete: 'cascade' }),
+    month: text('month').notNull(),
+    assetsTotal: money15('assets_total').notNull(),
+    liabilitiesTotal: money15('liabilities_total').notNull(),
+    netWorth: money15('net_worth').notNull(),
+    source: text('source', { enum: ['recorded', 'estimated'] }).notNull(),
+    updatedAt: ts('updated_at').notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.ledgerId, t.month] }),
+    check('net_worth_snapshots_source_check', sql`${t.source} in ('recorded', 'estimated')`),
+  ],
+);
+
 export const LOAN_TYPES = ['mortgage', 'auto', 'personal', 'student', 'credit', 'other'] as const;
 
 export const loans = pgTable(
@@ -473,6 +495,7 @@ export const ledgersRelations = relations(ledgers, ({ one, many }) => ({
   transactions: many(transactions),
   budgets: many(budgets),
   monthPlans: many(monthPlans),
+  netWorthSnapshots: many(netWorthSnapshots),
   loans: many(loans),
   loanPayments: many(loanPayments),
   assets: many(assetsInvestments),
@@ -517,6 +540,10 @@ export const monthPlansRelations = relations(monthPlans, ({ one }) => ({
   ledger: one(ledgers, { fields: [monthPlans.ledgerId], references: [ledgers.id] }),
 }));
 
+export const netWorthSnapshotsRelations = relations(netWorthSnapshots, ({ one }) => ({
+  ledger: one(ledgers, { fields: [netWorthSnapshots.ledgerId], references: [ledgers.id] }),
+}));
+
 export const loansRelations = relations(loans, ({ one, many }) => ({
   ledger: one(ledgers, { fields: [loans.ledgerId], references: [ledgers.id] }),
   creator: one(users, { fields: [loans.userId], references: [users.id] }),
@@ -556,6 +583,7 @@ export type AccountMovement = typeof accountMovements.$inferSelect;
 export type Transaction = typeof transactions.$inferSelect;
 export type Budget = typeof budgets.$inferSelect;
 export type MonthPlan = typeof monthPlans.$inferSelect;
+export type NetWorthSnapshot = typeof netWorthSnapshots.$inferSelect;
 export type Loan = typeof loans.$inferSelect;
 export type LoanPayment = typeof loanPayments.$inferSelect;
 export type Asset = typeof assetsInvestments.$inferSelect;

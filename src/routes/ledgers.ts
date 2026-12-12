@@ -19,6 +19,7 @@ import { importsRouter } from './imports.js';
 import { loansRouter } from './loans.js';
 import { loadUserMemberships } from './me.js';
 import { monthPlansRouter } from './monthPlans.js';
+import { netWorthRouter } from './netWorth.js';
 import { transactionsRouter } from './transactions.js';
 import { transfersRouter } from './transfers.js';
 
@@ -473,5 +474,6 @@ scoped.use('/assets', assetsRouter);
 scoped.use('/goals', goalsRouter);
 scoped.use('/analytics', analyticsRouter);
 scoped.use('/bills', billsRouter);
+scoped.use('/net-worth', netWorthRouter);
 
 ledgersRouter.use('/:ledgerId', scoped);

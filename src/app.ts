@@ -22,6 +22,7 @@ import { ledgersRouter } from './routes/ledgers.js';
 import { loansRouter } from './routes/loans.js';
 import { meRouter } from './routes/me.js';
 import { monthPlansRouter } from './routes/monthPlans.js';
+import { netWorthRouter } from './routes/netWorth.js';
 import { transactionsRouter } from './routes/transactions.js';
 import { transfersRouter } from './routes/transfers.js';
 
@@ -87,6 +88,7 @@ personal.use('/month-plans', monthPlansRouter);
   personal.use('/goals', goalsRouter);
   personal.use('/analytics', analyticsRouter);
   personal.use('/bills', billsRouter);
+  personal.use('/net-worth', netWorthRouter);
   api.use(personal);
 
   app.use('/api/v1', api);
