@@ -11,6 +11,7 @@ import { errorHandler, notFoundHandler } from './middleware/errors.js';
 import { accountsRouter } from './routes/accounts.js';
 import { analyticsRouter } from './routes/analytics.js';
 import { assetsRouter } from './routes/assets.js';
+import { billsRouter } from './routes/bills.js';
 import { budgetsRouter } from './routes/budgets.js';
 import { categoriesRouter } from './routes/categories.js';
 import { expenseScansRouter } from './routes/expenseScans.js';
@@ -20,6 +21,7 @@ import { invitesRouter } from './routes/invites.js';
 import { ledgersRouter } from './routes/ledgers.js';
 import { loansRouter } from './routes/loans.js';
 import { meRouter } from './routes/me.js';
+import { monthPlansRouter } from './routes/monthPlans.js';
 import { transactionsRouter } from './routes/transactions.js';
 import { transfersRouter } from './routes/transfers.js';
 
@@ -79,10 +81,12 @@ export function createApp() {
   personal.use('/transactions', transactionsRouter);
   personal.use('/imports', importsRouter);
   personal.use('/budgets', budgetsRouter);
+personal.use('/month-plans', monthPlansRouter);
   personal.use('/loans', loansRouter);
   personal.use('/assets', assetsRouter);
   personal.use('/goals', goalsRouter);
   personal.use('/analytics', analyticsRouter);
+  personal.use('/bills', billsRouter);
   api.use(personal);
 
   app.use('/api/v1', api);

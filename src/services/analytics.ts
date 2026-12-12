@@ -21,6 +21,7 @@ import { round2 } from '../lib/money.js';
 import { portfolioSummary } from '../routes/assets.js';
 import { budgetsWithSpend } from '../routes/budgets.js';
 import { txColumns } from '../routes/transactions.js';
+import { type Tx } from '../services/audit.js';
 import type { CategoryAmount, MonthTotals } from './compare.js';
 import { computeHealthScore } from './healthScore.js';
 import { buildInsights } from './insights.js';
@@ -66,9 +67,9 @@ export async function monthTotals(ledgerId: string, month: string): Promise<Mont
   return { income: p!.income, expense: p!.expense };
 }
 
-export async function categoryAmounts(ledgerId: string, month: string): Promise<CategoryAmount[]> {
+export async function categoryAmounts(ledgerId: string, month: string, tx: Tx = getDb()): Promise<CategoryAmount[]> {
   const { start, end } = monthRange(month);
-  const rows = await getDb()
+  const rows = await tx
     .select({
       categoryId: transactions.categoryId,
       name: sql<string>`coalesce(${categories.name}, 'Uncategorized')`,

@@ -1,8 +1,9 @@
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, countDistinct, eq, lt } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/client.js';
-import { categories } from '../db/schema.js';
+import { budgets, categories } from '../db/schema.js';
+import { currentMonth } from '../lib/dates.js';
 import { HttpError, notFound, parse } from '../lib/http.js';
 import { enforceLedgerWriteRole, lid, uid } from '../middleware/auth.js';
 import { diffFields, recordAudit, type Tx } from '../services/audit.js';
@@ -47,6 +48,16 @@ categoriesRouter.get('/', async (req, res) => {
     .where(and(eq(categories.ledgerId, ledgerId), type ? eq(categories.type, type) : undefined))
     .orderBy(asc(categories.type), asc(categories.createdAt), asc(categories.name));
   res.json({ items: rows });
+});
+
+/** Past planned months for this category (the phone warns before deleting such a category). */
+categoriesRouter.get('/:id/plan-impact', async (req, res) => {
+  const { id } = parse(IdParam, req.params);
+  const [row] = await getDb()
+    .select({ n: countDistinct(budgets.month) })
+    .from(budgets)
+    .where(and(eq(budgets.ledgerId, lid(req)), eq(budgets.categoryId, id), lt(budgets.month, currentMonth())));
+  res.json({ pastPlanMonths: row?.n ?? 0 });
 });
 
 categoriesRouter.post('/', async (req, res) => {

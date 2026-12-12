@@ -2,7 +2,7 @@ import { and, asc, eq, gte, lt, sql } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/client.js';
-import { budgets, categories, transactions } from '../db/schema.js';
+import { budgets, categories, monthPlans, transactions } from '../db/schema.js';
 import { currentMonth, MonthSchema, monthRange } from '../lib/dates.js';
 import { notFound, parse } from '../lib/http.js';
 import { round2 } from '../lib/money.js';
@@ -15,6 +15,20 @@ const UpsertSchema = z.object({
   month: MonthSchema.default(() => currentMonth()),
   limitAmount: z.coerce.number().positive().max(999_999_999_999).transform(round2),
 });
+
+/**
+ * Legacy budget writes bump month_plans.version (upserting the row at version 1 when
+ * missing) so a plan editor holding a stale version gets a 409 on save.
+ */
+async function bumpMonthPlanVersion(tx: Tx, ledgerId: string, month: string): Promise<void> {
+  await tx
+    .insert(monthPlans)
+    .values({ ledgerId, month, version: 1 })
+    .onConflictDoUpdate({
+      target: [monthPlans.ledgerId, monthPlans.month],
+      set: { version: sql`${monthPlans.version} + 1`, updatedAt: new Date() },
+    });
+}
 
 export type BudgetStatus = 'on_track' | 'warning' | 'over';
 
@@ -81,6 +95,8 @@ budgetsRouter.put('/', async (req, res) => {
   const userId = uid(req);
   const full = await getDb().transaction(async (tx) => {
     const cat = await assertCategory(ledgerId, body.categoryId, 'expense', tx);
+    // Lock the month header before budget rows (same order as PUT /month-plans) to avoid deadlocks.
+    await bumpMonthPlanVersion(tx, ledgerId, body.month);
     const [existing] = await tx
       .select()
       .from(budgets)
@@ -120,6 +136,14 @@ budgetsRouter.delete('/:id', async (req, res) => {
   const ledgerId = lid(req);
   const userId = uid(req);
   await getDb().transaction(async (tx) => {
+    const [target] = await tx
+      .select({ month: budgets.month })
+      .from(budgets)
+      .where(and(eq(budgets.id, id), eq(budgets.ledgerId, ledgerId)))
+      .limit(1);
+    if (!target) throw notFound('Budget');
+    // Lock the month header before the budget row (same order as PUT /month-plans).
+    await bumpMonthPlanVersion(tx, ledgerId, target.month);
     const [row] = await tx
       .delete(budgets)
       .where(and(eq(budgets.id, id), eq(budgets.ledgerId, ledgerId)))

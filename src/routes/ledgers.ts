@@ -11,12 +11,14 @@ import { diffFields, recordAudit } from '../services/audit.js';
 import { accountsRouter } from './accounts.js';
 import { analyticsRouter } from './analytics.js';
 import { assetsRouter } from './assets.js';
+import { billsRouter } from './bills.js';
 import { budgetsRouter } from './budgets.js';
 import { categoriesRouter } from './categories.js';
 import { goalsRouter } from './goals.js';
 import { importsRouter } from './imports.js';
 import { loansRouter } from './loans.js';
 import { loadUserMemberships } from './me.js';
+import { monthPlansRouter } from './monthPlans.js';
 import { transactionsRouter } from './transactions.js';
 import { transfersRouter } from './transfers.js';
 
@@ -465,9 +467,11 @@ scoped.use('/transfers', transfersRouter);
 scoped.use('/transactions', transactionsRouter);
 scoped.use('/imports', importsRouter);
 scoped.use('/budgets', budgetsRouter);
+scoped.use('/month-plans', monthPlansRouter);
 scoped.use('/loans', loansRouter);
 scoped.use('/assets', assetsRouter);
 scoped.use('/goals', goalsRouter);
 scoped.use('/analytics', analyticsRouter);
+scoped.use('/bills', billsRouter);
 
 ledgersRouter.use('/:ledgerId', scoped);

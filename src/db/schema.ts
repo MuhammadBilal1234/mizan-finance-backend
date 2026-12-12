@@ -316,6 +316,21 @@ export const budgets = pgTable(
   ],
 );
 
+/** Per (ledger, month) plan header: expected income + optimistic-concurrency version. Planned category amounts live in `budgets`. */
+export const monthPlans = pgTable(
+  'month_plans',
+  {
+    ledgerId: uuid('ledger_id')
+      .notNull()
+      .references(() => ledgers.id, { onDelete: 'cascade' }),
+    month: text('month').notNull(),
+    expectedIncome: money('expected_income'),
+    version: integer('version').notNull().default(0),
+    updatedAt: ts('updated_at').notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.ledgerId, t.month] })],
+);
+
 export const LOAN_TYPES = ['mortgage', 'auto', 'personal', 'student', 'credit', 'other'] as const;
 
 export const loans = pgTable(
@@ -457,6 +472,7 @@ export const ledgersRelations = relations(ledgers, ({ one, many }) => ({
   categories: many(categories),
   transactions: many(transactions),
   budgets: many(budgets),
+  monthPlans: many(monthPlans),
   loans: many(loans),
   loanPayments: many(loanPayments),
   assets: many(assetsInvestments),
@@ -497,6 +513,10 @@ export const budgetsRelations = relations(budgets, ({ one }) => ({
   category: one(categories, { fields: [budgets.categoryId], references: [categories.id] }),
 }));
 
+export const monthPlansRelations = relations(monthPlans, ({ one }) => ({
+  ledger: one(ledgers, { fields: [monthPlans.ledgerId], references: [ledgers.id] }),
+}));
+
 export const loansRelations = relations(loans, ({ one, many }) => ({
   ledger: one(ledgers, { fields: [loans.ledgerId], references: [ledgers.id] }),
   creator: one(users, { fields: [loans.userId], references: [users.id] }),
@@ -535,6 +555,7 @@ export type Account = typeof accounts.$inferSelect;
 export type AccountMovement = typeof accountMovements.$inferSelect;
 export type Transaction = typeof transactions.$inferSelect;
 export type Budget = typeof budgets.$inferSelect;
+export type MonthPlan = typeof monthPlans.$inferSelect;
 export type Loan = typeof loans.$inferSelect;
 export type LoanPayment = typeof loanPayments.$inferSelect;
 export type Asset = typeof assetsInvestments.$inferSelect;
